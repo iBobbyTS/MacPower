@@ -1,0 +1,98 @@
+{
+  "version": 7,
+  "mode": "automatic",
+  "automaticActuator": "domains",
+  "automaticGPU": "stock",
+  "link": false,
+  "level": 100,
+  "pMHz": 0,
+  "eMHz": 0,
+  "gpu": "stock",
+  "menu": "watts",
+  "lidGuard": true,
+  "limits": {
+    "temperature": {
+      "enabled": true,
+      "value": 80
+    },
+    "machine": {
+      "enabled": true,
+      "value": 60
+    },
+    "batteryMachine": {
+      "enabled": false,
+      "value": 60
+    },
+    "package": {
+      "enabled": false,
+      "value": 35
+    },
+    "adapterMargin": {
+      "enabled": false,
+      "value": 5
+    },
+    "pAbove": {
+      "enabled": false,
+      "value": 65
+    },
+    "eAbove": {
+      "enabled": false,
+      "value": 65
+    },
+    "followMean": {
+      "enabled": true,
+      "value": 85
+    },
+    "followPeak": {
+      "enabled": true,
+      "value": 95
+    },
+    "cpuPeak": {
+      "enabled": true,
+      "value": 105
+    },
+    "gpuPeak": {
+      "enabled": true,
+      "value": 100
+    },
+    "battery": {
+      "enabled": true,
+      "value": 42
+    },
+    "batterySpread": {
+      "enabled": true,
+      "value": 2
+    },
+    "drain": {
+      "enabled": false,
+      "value": 500
+    },
+    "fanHot": {
+      "enabled": true,
+      "value": 90
+    },
+    "partialCPU": {
+      "enabled": false,
+      "value": 65
+    }
+  },
+  "tuning": {
+    "window": 5,
+    "attack": 2,
+    "release": 20,
+    "tempGap": 3,
+    "wattGap": 5,
+    "activityGap": 15,
+    "gpuDwell": 5,
+    "gpuRaisePercent": 95,
+    "systemDwell": 30,
+    "maxGap": 3,
+    "missingGrace": 2,
+    "fanMin": 300,
+    "drainDelay": 8,
+    "heartbeat": 4,
+    "cpuDwell": 3
+  },
+  "referenceP": 3756,
+  "referenceE": 2592
+}
