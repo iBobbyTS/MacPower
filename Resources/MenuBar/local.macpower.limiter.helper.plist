@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>local.macpower.limiter.helper</string>
+<key>BundleProgram</key><string>Contents/Helpers/MacPowerHelper</string>
+<key>MachServices</key><dict><key>local.macpower.limiter.helper</key><true/></dict>
+<key>ProcessType</key><string>Interactive</string>
+</dict></plist>

@@ -389,7 +389,7 @@ func modeTests(_ home: URL) throws {
         rejects("不能接管低电量") {
             _ = try channel.shell(initial: PowerModes(ac: 1, battery: 1), heartbeat: 4)
         }
-        let script = try channel.appleScript(initial: initial, heartbeat: 4)
+        let script = program
         check(!script.contains("with timeout") && script.contains("while alive; do"), "接电控制只依赖存活检查")
         // 替换全部写入点，在无特权 sh 中只操作模拟值。脚本无权调用真实的 pmset。
         let fixture = """
@@ -632,6 +632,18 @@ func indicatorTests() {
 }
 
 func domainTests(_ defaults: Settings) throws {
+    var guards = defaults
+    guards[.followMean].value = 82
+    guards[.followPeak].enabled = false
+    guards[.battery].value = 39
+    guards.lidGuard = false
+    let params = DomainChannel.parameters(guards).map { $0.intValue }
+    check(params == [guards[.heartbeat], guards.supportsBattery ? 1 : 0, 82, 0, 39, 0], "后台服务传递独立保护和关闭状态")
+    let lost = Outcome(actuator: .domains, status: 90, trace: "Helper 连接或签名校验失败", before: nil, after: nil)
+    check(!lost.returned && !lost.verified, "失去后台服务回复不能宣称已归还")
+    let failed = Outcome(actuator: .system, status: 90, trace: "", before: nil, after: nil)
+    check(!failed.returned && !failed.verified, "接电会话通信失败保留复核记录")
+
     var c = defaults
     check(c.actuator == .domains && c.manual == .stock, "默认三域，手动无固定请求")
     c.mode = .manual

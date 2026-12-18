@@ -16,7 +16,7 @@ enum Page: String {
         switch self {
         case .home: 418
         case .goals: 310
-        case .settings: 376
+        case .settings: 424
         case .domains: 278
         case .response: 476
         case .help: 412

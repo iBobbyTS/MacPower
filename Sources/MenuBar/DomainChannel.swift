@@ -1,11 +1,10 @@
-import CryptoKit
 import Foundation
 
 // The socket carries only monotonic time, paired P MHz, E MHz and GPU mW.
 // A cancelled or late authentication cannot replay queued control commands.
 final class DomainChannel {
     private let directory: URL
-    private let endpoint: String
+    let endpoint: String
     private var server: Int32 = -1
     private var peer: Int32 = -1
     private(set) var closed = false
@@ -30,6 +29,12 @@ final class DomainChannel {
         peer = MPAcceptHelper(server)
         if peer == -2 { return false }
         guard peer >= 0 else { throw ControlError.failure("无法核对执行端身份") }
+        // Only the connected pair is needed now. A later abrupt client exit
+        // must not strand a listener pathname or a private directory.
+        _ = Darwin.close(server)
+        server = -1
+        _ = unlink(endpoint)
+        _ = rmdir(directory.path)
         return true
     }
 
@@ -46,41 +51,17 @@ final class DomainChannel {
         if closed { return }
         closed = true
         if peer >= 0 { _ = Darwin.close(peer) }
-        if server >= 0 { _ = Darwin.close(server) }
-        _ = unlink(endpoint)
-        _ = rmdir(directory.path)
+        if server >= 0 || peer < 0 {
+            if server >= 0 { _ = Darwin.close(server) }
+            _ = unlink(endpoint)
+            _ = rmdir(directory.path)
+        }
     }
     deinit { close() }
 
-    func appleScript(helper: URL, heartbeat: Int, battery: Bool, settings: Settings) throws -> String {
-        guard helper.isFileURL, (3...10).contains(heartbeat), getuid() != 0,
-            [helper.path, endpoint, DiagnosticLog.folder.path].allSatisfy({ !$0.contains("\n") && !$0.contains("\r") }),
-            SHA256.hash(data: try Data(contentsOf: helper)).map({ String(format: "%02x", $0) }).joined()
-                == domainHelperSHA256
-        else { throw ControlError.failure("三域执行端校验失败") }
-        let validated = try settings.validated()
-        let guards = [Rule.followMean, .followPeak, .battery].map {
-            validated[$0].enabled ? String(validated[$0].value) : "0"
-        }.joined(separator: " ") + (validated.lidGuard ? " 1" : " 0")
-        try DiagnosticLog.prepareSession(DiagnosticLog.folder)
-        func quote(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
-        // Verify the exact private copy after copying, before executing it.
-        // It is never installed as a service or made setuid.
-        let shell = """
-            set -eu
-            umask 077
-            d=$(/usr/bin/mktemp -d /private/var/run/macpower.XXXXXXXX)
-            trap '/bin/rm -f "$d/controller"; /bin/rmdir "$d"' EXIT
-            /bin/cat \(quote(helper.path)) > "$d/controller"
-            hash=$(/usr/bin/shasum -a 256 "$d/controller" | /usr/bin/cut -c1-64)
-            [ "$hash" = '\(domainHelperSHA256)' ] || exit 78
-            /bin/chmod 500 "$d/controller"
-            rc=0
-            "$d/controller" \(quote(endpoint)) \(getpid()) \(getuid()) \(heartbeat) \(battery ? 1 : 0) \(quote(DiagnosticLog.folder.path)) \(guards) 2>&1 || rc=$?
-            echo "domain_status $rc"
-            """
-        let escaped = shell.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-        return "do shell script \"\(escaped)\" with administrator privileges"
+    static func parameters(_ c: Settings) -> [NSNumber] {
+        let limits = [Rule.followMean, .followPeak, .battery].map { c[$0].enabled ? c[$0].value : 0 }
+        return ([c[.heartbeat], c.supportsBattery ? 1 : 0] + limits + [c.lidGuard ? 1 : 0])
+            .map { NSNumber(value: $0) }
     }
 }

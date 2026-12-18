@@ -1,3 +1,4 @@
+import ServiceManagement
 import AppKit
 import SwiftUI
 
@@ -5,6 +6,8 @@ import SwiftUI
 struct SettingsPage: View {
     @ObservedObject var model: Monitor
     @State private var reset = false
+    @State private var helperMessage: String?
+    @State private var helperBusy = false
     var body: some View {
         HStack {
             Text("菜单栏显示")
@@ -40,6 +43,39 @@ struct SettingsPage: View {
                 Button("恢复默认…") { reset = true }.disabled(model.running)
             }
         }.controlSize(.small)
+        HStack {
+            Text("后台服务")
+            Text(HelperService.state).foregroundStyle(.secondary)
+            Spacer()
+            Button(HelperService.service.status == .enabled ? "检查连接" : "启用…") {
+                do {
+                    try HelperService.requireEnabled()
+                    helperBusy = true
+                    if !MPRequest("check", "", [], { code, _ in
+                        DispatchQueue.main.async {
+                            helperBusy = false
+                            helperMessage = code == 0 ? "后台服务连接正常" : "连接失败，请停用后重新启用"
+                        }
+                    }) {
+                        helperBusy = false
+                        helperMessage = "无法校验签名"
+                    }
+                } catch { helperMessage = error.localizedDescription }
+            }
+            if HelperService.service.status == .enabled || HelperService.service.status == .requiresApproval {
+                Button("停用") {
+                    helperBusy = true
+                    Task { @MainActor in
+                        do {
+                            try await HelperService.service.unregister()
+                            helperMessage = "后台服务已注销"
+                        } catch { helperMessage = error.localizedDescription }
+                        helperBusy = false
+                    }
+                }
+            }
+        }.controlSize(.small).disabled(model.running || model.pending || helperBusy)
+        if let helperMessage { Text(helperMessage).captionText() }
         if let reason = model.configIssue ?? model.notice {
             Text(reason).captionText()
         } else if model.running {

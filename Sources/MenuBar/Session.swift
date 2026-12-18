@@ -43,6 +43,8 @@ struct Outcome {
                 || (domainResult?.first == 0 && trace.split(whereSeparator: \.isNewline).last == "domain_status 0"))
     }
     var explanation: String {
+        if actuator != .gpu && status == 90 { return "后台服务连接失败，请复核原值和服务签名" }
+        if actuator != .gpu && status == 75 { return "后台服务正在处理其他会话，请复核当前设置" }
         if actuator == .domains {
             if verified { return "P 核、E 核和 GPU 已归还" }
             if trace.contains("(-128)") { return "已取消系统授权" }
@@ -67,7 +69,7 @@ struct Outcome {
         if verified { return actuator == .gpu ? "GPU 原目标已核对" : "接电与电池模式已核对" }
         if actuator == .system {
             if trace.contains("-128") || trace.contains("User canceled") { return "已取消系统授权" }
-            if trace.contains("(34)") || trace.contains("(39)") { return "模式被外部更改，已停止写入" }
+            if status == 34 || status == 39 { return "模式被外部更改，已停止写入" }
             if before != after { return "模式读回与开始时不同，请检查系统设置" }
             return "接电模式会话异常结束，请核对当前模式"
         }
@@ -119,20 +121,16 @@ final class ControlSession: SessionDriver {
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
-        var source: Data?
+        var request: (String, String, [NSNumber])?
         switch c.actuator {
         case .domains:
             before = nil
             channel = nil
             command = nil
             let io = try DomainChannel(parent: parent)
-            let executable = gpuExecutable.deletingLastPathComponent().appendingPathComponent("domain-session")
+            try DiagnosticLog.prepareSession(DiagnosticLog.folder)
             domains = io
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-"]
-            source = Data(
-                (try io.appleScript(helper: executable, heartbeat: c[.heartbeat], battery: c.supportsBattery, settings: c) + "\n")
-                    .utf8)
+            request = ("domains", io.endpoint, DomainChannel.parameters(c))
         case .gpu:
             before = nil
             channel = nil
@@ -150,24 +148,18 @@ final class ControlSession: SessionDriver {
             channel = signal
             command = nil
             before = modes
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-"]
-            let script = try signal.appleScript(initial: modes, heartbeat: c[.heartbeat])
-            source = Data((script + "\n").utf8)
+            request = ("ac", signal.directory.path, [NSNumber(value: c[.heartbeat]), NSNumber(value: modes.ac)])
             try signal.beat(lowPower: false)
         }
-        try process.run()
-        if let source {
-            // osascript 从标准输入解析固定脚本。没有接受用户命令的窗口。
-            do {
-                try input.fileHandleForWriting.write(contentsOf: source)
-                try input.fileHandleForWriting.close()
-            } catch {
-                channel?.close()
-                try? input.fileHandleForWriting.close()
-                throw error
-            }
+        if let request {
+            let original = before
+            guard MPRequest(request.0, request.1, request.2, { code, trace in
+                let after = c.actuator == .system ? PowerModes.read() : nil
+                completion(Outcome(actuator: c.actuator, status: code, trace: trace, before: original, after: after))
+            }) else { throw ControlError.failure("无法校验后台服务签名") }
+            return
         }
+        try process.run()
         let child = process
         let reader = output.fileHandleForReading
         let original = before
@@ -188,7 +180,7 @@ final class ControlSession: SessionDriver {
 
     func send(_ advice: Advice, sample: Sample) throws {
         let now = continuousTime()
-        guard !closed, process.isRunning, !advice.stop,
+        guard !closed, (config.actuator != .gpu || process.isRunning), !advice.stop,
             (0...config.maxStep).contains(advice.step)
                 || (config.supportsBattery && advice.request == .stock && advice.step == GPUCap.stock.index),
             now >= sample.time,
@@ -201,7 +193,7 @@ final class ControlSession: SessionDriver {
             guard try domains.connectIfReady() else { return }
             if lastRequest == nil {
                 guard !advice.missing, Governor.canStart(sample, config, now: now) == nil else {
-                    throw ControlError.failure("认证后启动条件已变化")
+                    throw ControlError.failure("连接后启动条件已变化")
                 }
             }
             try domains.send(advice.request, sampledAt: sample.time)

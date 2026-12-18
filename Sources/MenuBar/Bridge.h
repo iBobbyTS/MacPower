@@ -3,3 +3,4 @@
 #import "SystemSnapshot.h"
 #import "PowerLevels.h"
 #import "ControlSocket.h"
+#import "../Helper/Service.h"

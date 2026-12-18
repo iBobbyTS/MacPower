@@ -4,6 +4,10 @@ import SwiftUI
 @main @MainActor
 struct MacPower {
     static func main() {
+        if CommandLine.arguments.count == 2, CommandLine.arguments[1].hasPrefix("--helper-") {
+            do { exit(try HelperService.diagnose(CommandLine.arguments[1])) }
+            catch { print(error.localizedDescription); exit(1) }
+        }
         let app = NSApplication.shared
         let delegate = MenuDelegate()
         app.setActivationPolicy(.accessory)

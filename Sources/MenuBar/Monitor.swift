@@ -59,7 +59,7 @@ final class Monitor: ObservableObject {
         if pending { return "归还待核对" }
         if stopping { return session == nil ? "等待新读数…" : "正在归还…" }
         guard let session else { return "系统控制" }
-        if session.waitingForAuthorization { return "等待系统授权…" }
+        if session.waitingForAuthorization { return "等待后台服务…" }
         // Keep the applied power target stable across idle/wake transitions.
         if session.config.mode == .manual && sample?.waitingForTemperature == true && session.lastRequest == .stock {
             return "已应用 · 等待完整测温"
@@ -345,6 +345,7 @@ final class Monitor: ObservableObject {
             if config.actuator == .system && (current == nil || current?.ac == 1) {
                 throw ControlError.failure("接电模式已变化，请重新核对")
             }
+            if config.actuator != .gpu { try HelperService.requireEnabled() }
             let record = Pending(
                 actuator: config.actuator, originalAC: current?.ac, originalBattery: current?.battery,
                 originalGPU: sample.gpuTarget ?? -1, started: Date(), initiallyUnpublishedE: sample.eFixed == nil)
@@ -397,7 +398,7 @@ final class Monitor: ObservableObject {
         do {
             try control.send(next, sample: s)
             let text =
-                control.waitingForAuthorization ? "等待系统授权" : "请求 \(next.title(control.config)) · " + next.reason
+                control.waitingForAuthorization ? "等待后台服务" : "请求 \(next.title(control.config)) · " + next.reason
             if lastLog != text {
                 log(text)
                 lastLog = text
