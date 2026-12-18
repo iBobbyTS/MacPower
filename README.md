@@ -1,5 +1,7 @@
 # MacPower
 
+**简体中文** · [English](README.en.md)
+
 在 Mac 菜单栏查看整机功耗和温度，分别调节 P 核、E 核和 GPU，或让 MacPower 按温度和供电条件自动升降档。
 
 [下载 MacPower 0.9.0 · Apple Silicon](https://github.com/iBobbyTS/MacPower/releases/download/v0.9.0/MacPower-0.9.0-arm64.zip) · [发布说明](https://github.com/iBobbyTS/MacPower/releases/tag/v0.9.0) · [使用手册](docs/menu-bar.md) · [开发指南](docs/development.md)
