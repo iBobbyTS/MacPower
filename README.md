@@ -2,7 +2,7 @@
 
 在 Mac 菜单栏查看整机功耗和温度，分别调节 P 核、E 核和 GPU，或让 MacPower 按温度和供电条件自动升降档。
 
-[下载 MacPower 0.9.0 · Apple Silicon](https://github.com/iBobbyTS/MacPower/releases/download/v0.9.0/MacPower-0.9.0-arm64.zip) · [发布说明与 SHA-256](https://github.com/iBobbyTS/MacPower/releases/tag/v0.9.0) · [使用手册](docs/menu-bar.md) · [开发指南](docs/development.md)
+[下载 MacPower 0.9.0 · Apple Silicon](https://github.com/iBobbyTS/MacPower/releases/download/v0.9.0/MacPower-0.9.0-arm64.zip) · [发布说明](https://github.com/iBobbyTS/MacPower/releases/tag/v0.9.0) · [使用手册](docs/menu-bar.md) · [开发指南](docs/development.md)
 
 <p>
   <img src="docs/images/manual.png" width="46%" alt="手动控制，P 核上限 3096 MHz，E 核上限 1788 MHz，GPU 目标 25 W">
@@ -43,6 +43,12 @@
 CPU 上限通过私有接口动态跟随系统选档。它有延迟，早期实验曾触发内核崩溃。**请先保存工作**，不要同时运行其他调频工具。整机目标依据机内读数，瞬时功率可能超标，也不能保证充电器输入或墙插功率。
 
 接管 CPU 前会核对核心簇在线状态和测温质量。控制期间若检测到系统限制、过热或关键读数失效，应用会尝试归还控制。另有独立监护处理失联。系统卡死、崩溃或多个进程同时退出仍可能导致设置残留。菜单栏白色表示未确认接管，黄色表示正在控制，红色表示触发退让。归还未确认时请先查看[诊断与恢复](docs/menu-bar.md#调试与恢复)。
+
+## 参与贡献
+
+欢迎开发者在自己的 Mac 上测试 MacPower，尤其欢迎一起适配更多 Apple Silicon 芯片。即使机型尚未支持调节，也可以从[只读采样](Research/README.md#只读采样示例)开始，核对温度、功耗和频率读数。
+
+欢迎在 [Issues](https://github.com/iBobbyTS/MacPower/issues) 分享芯片型号、机型标识、macOS 构建版本和测试结果，或提交 Pull Request，附上已验证的功能和已知限制。
 
 ## 开发者
 
