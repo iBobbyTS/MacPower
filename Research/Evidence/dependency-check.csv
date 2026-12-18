@@ -1,0 +1,9 @@
+provider,reference_only,dependency,other_diagnostics,runtime
+ApplePassthroughPPM,ApplePPMCPMS::getClientState,OK,Invalid ownership / Bad code signature,never loaded
+AppleT6041CLPC,clpc::cpu::DVFManager::setFixedFrequency,no compatible version for 1,Invalid ownership / Bad code signature,never loaded
+AppleT6041CLPC,clpc::CLPC::setGPUTargetsAndLimits,no compatible version for 1,Invalid ownership / Bad code signature,never loaded
+AppleT6041CLPC,clpc::CLPC::setExternalPowerPreSplitBudget,no compatible version for 1,Invalid ownership / Bad code signature,never loaded
+com.apple.kpi.mach,mach_absolute_time,OK,Invalid ownership / Bad code signature,never loaded
+ApplePassthroughPPM,ApplePPMCPMS::requestPowerBudget,OK,Invalid ownership / Bad code signature,never loaded
+AppleT6041CLPC,clpc::CLPC::setSlowThermalBudget,no compatible version for 1,Invalid ownership / Bad code signature,never loaded
+ApplePassthroughPPM,ApplePPMCPMS::setDetailedThermalBudgets,OK,Invalid ownership / Bad code signature,never loaded

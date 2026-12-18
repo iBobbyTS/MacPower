@@ -1,0 +1,34 @@
+{
+  "host": "Mac16,5",
+  "build": "26A434",
+  "firmware_url": "https://updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/UniversalMac_27.0.1_26A434_Restore.ipsw",
+  "manifest_sha256": "2585e3bd35a2491773bdf8c40803e0b10aa6ed222a27c790b34d25b5fa6842af",
+  "kernel_member_sha384": {
+    "kernelcache.release.mac15j": "b47a69255fc85c0094393f765dd790fdb5c4144bb72f33b9f6942b878cd4644634078633c2968c3bec0c7a94e9a14644",
+    "kernelcache.release.mac16j": "6eed45a17d28a52db187fb5e936a69f7c697994e3afdec9b56693247a648ba21362ca0058a57c6c94753fea7b50df8ea"
+  },
+  "apple_pmgr_uuid": "D750E484-C320-391D-8C95-CF98C44FBBBC",
+  "XNU_source_commit": "f6217f891ac0bb64f3d375211650a4c1ff8ca1ea",
+  "loaded_boot_collection": [
+    "com.apple.driver.AppleT6041PMGR"
+  ],
+  "load_tags": {
+    "ApplePMGR": 176,
+    "AppleT6041PMGR": 177,
+    "AppleT6041CLPC": 182,
+    "observed_aux_kext": 268
+  },
+  "cpu_period_source": "pmgr voltage-states1/5/13",
+  "timebase_ns": [
+    125,
+    3
+  ],
+  "assumed_dvd_period_us": 8000,
+  "assumed_dvd_threshold_us": 1000,
+  "model_tests": {
+    "factor_values_per_cluster": 65537,
+    "clusters": 3,
+    "raw_limits_reached": 20,
+    "timing_on_hardware_verified": false
+  }
+}

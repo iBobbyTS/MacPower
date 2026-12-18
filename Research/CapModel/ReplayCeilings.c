@@ -1,6 +1,6 @@
 /* 只回放随研究包保存的两种 CLPC 选档 CSV。每条记录只有一个簇的决策，
  * 其余簇使用空闲占位，绝不把不同时间的记录拼成同一次原厂决策。 */
-#include "../Sources/ClusterFrequencies.h"
+#include "../../Sources/ClusterFrequencies.h"
 #include "CapPolicy.h"
 #include <stdint.h>
 #include <stdio.h>

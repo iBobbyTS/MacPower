@@ -1,2 +1,10 @@
 # OS Junk
 *.DS_Store
+
+# Local builds, experiment captures and signing material
+/outputs/
+*.p12
+*.pfx
+*.key
+*.keychain-db
+__pycache__/

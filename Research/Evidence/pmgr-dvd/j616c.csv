@@ -1,0 +1,5 @@
+macOS,build,model,dvd-period-us,dvd-threshold-us,dvd-factor,device_tree_sha384,source
+15.1,24B2083,"Mac16,5",,,,58ab7c67b0e2fc0c9b51115934c8f5df4fc8d7c2d8a4e58fcd7709e2b09cc720d8b618b461677473f6dfae1eb9bd0307,https://updates.cdn-apple.com/2024FallFCS/fullrestores/072-12302/3786987A-AD94-4BFB-81B8-56D3841CA81B/UniversalMac_15.1_24B2083_Restore.ipsw
+26.6.2,25G83,"Mac16,5",,,,6477e4e2d49368ef0d7054498d1eb58e5cb547d2ed3b92f858bc92f6f955db442f278e06eba8fe66d45b4283bba20226,https://updates.cdn-apple.com/2026SummerFCS/fullrestores/140-75212/A2A24B94-1FC1-45A3-93F7-C51B02AF1F4D/UniversalMac_26.6.2_25G83_Restore.ipsw
+27.0.1,26A434,"Mac16,5",,,,e3a210de3e8c41db7d0079935c0e909e87adc10a205922d845eed4669cdd9c2f1533a673ea0c568bb0f3b4ec06bd5659,https://updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/UniversalMac_27.0.1_26A434_Restore.ipsw
+27.3,26C62,"Mac16,5",,,,3e3376424fffb615ff31f7f7c5c5041373987e5be0424ebd38f331fc75cf08ff28fe7f6fa69c7610e904cadd0b3f9b90,https://updates.cdn-apple.com/2026FallFCS/4686dae0-e307-41d0-91de-505318423d84/UniversalMac_27.3_26C62_Restore.ipsw

@@ -1,0 +1,34 @@
+Mac16,5   26A434   本机 IORegistry 只读核查
+
+活跃档位（MHz）
+voltage-states1-sram 1020, 1404, 1788, 2112, 2352, 2532, 2592
+voltage-states5-sram 1260, 1512, 1800, 2088, 2352, 2616, 2868, 3096, 3300, 3468, 3624, 3756, 3828, 3888, 3948, 3996, 4044, 4104, 4416, 4512
+voltage-states13-sram 1260, 1512, 1800, 2088, 2352, 2616, 2868, 3096, 3300, 3468, 3624, 3756, 3828, 3888, 3948, 3996, 4044, 4104, 4416, 4512
+
+设备性能域
+SOC
+ECPU
+DCS
+PCPU
+ANE
+SOC_AFC
+SOC_AFI
+DISP
+PCPU1
+
+PMGR 投票表中的名称
+DCS
+SOC
+DISP_INT
+DISP_EXT
+
+PMP 调频域与状态
+DCS    F1 F2 F3 F4 F5 F6
+AFR    VMIN V2 VMID V4 V5 V6 V7
+SOC    VMIN VNOM VMAX VOVD
+DISP_INT    VMIN VNOM VMAX
+DISP_EXT    VMIN VNOM VMAX
+
+PMGR 用户客户端外部方法表
+1 项   ApplePMGRUserClient::_getBootProgressRegister
+属性写入与外部方法表是两条路径。

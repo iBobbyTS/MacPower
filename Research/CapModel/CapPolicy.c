@@ -1,5 +1,5 @@
 #include "CapPolicy.h"
-#include "../ClusterFrequencies.h"
+#include "../../Sources/ClusterFrequencies.h"
 
 /* 只计算期望值。失效表示没有附加条件，不能把历史值当成一条新请求发回去。 */
 MPSimulatedResult mp_simulate(MPFactoryChoice original, MPCapLease lease,

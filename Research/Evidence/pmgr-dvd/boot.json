@@ -1,0 +1,17 @@
+{
+  "build": "26A434",
+  "model": "Mac16,5",
+  "firstRegistryIDs": {
+    "AppleARMIODevice": "0x1000003fc",
+    "AppleT6041PMGR": "0x10000062b",
+    "ApplePMGRNub": "0x100000643",
+    "AppleCLPC": "0x100000698",
+    "AppleAPFSSnapshot": "0x100000c1f"
+  },
+  "PMGR_matched_at_boot": true,
+  "PMGR_primary_driver_terminate_options": false,
+  "PMGR_idle_function_references": 14,
+  "PMGR_DVD_telemetry_groups": 0,
+  "PMGR_DVD_keys": [],
+  "PMGR_DVD_published": []
+}

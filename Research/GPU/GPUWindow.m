@@ -1,6 +1,6 @@
 // Single short experiment for a measured Mac16,5, 26A434. No repeated target
 // writes. This does not implement a concurrent-safe independent vote.
-#import "../Sources/GPUControl/AGXAccess.h"
+#import "../../Sources/GPUControl/AGXAccess.h"
 
 static int apply(int from, int to) {
   if (from != baseline && to != baseline)

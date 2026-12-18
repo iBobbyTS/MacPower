@@ -80,7 +80,7 @@ static kern_return_t record(io_service_t unused, CFTypeRef value) {
 #define clock_gettime_nsec_np tick
 #define usleep delay
 #define main window_cli
-#import "../Research/GPUWindow.m"
+#import "../Research/GPU/GPUWindow.m"
 #undef main
 // 将时钟、父进程和管道均置于测试内存，覆盖完整主循环，真实目标写入与读取仍是前面的模拟函数。
 #include <poll.h>

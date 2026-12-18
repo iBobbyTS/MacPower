@@ -1,0 +1,462 @@
+{
+  "control_ns": 12000458208,
+  "held_ns": 14963151584,
+  "samples": 222,
+  "stats": {
+    "cpuVisiblePeakC": [
+      55.046875,
+      68
+    ],
+    "cpuMeanC": [
+      48.18661853245327,
+      55.12246520178659
+    ],
+    "batteryMaxC": [
+      30.4,
+      30.5
+    ],
+    "fan0RPM": [
+      0,
+      0
+    ],
+    "fan1RPM": [
+      0,
+      0
+    ],
+    "thermal": [
+      0,
+      0
+    ]
+  },
+  "writes": 28,
+  "phases": [
+    {
+      "cap": 3096,
+      "duration_ns": 5999859292,
+      "P0": {
+        "ack": {
+          "high": {
+            "longest_ns": 22095375,
+            "total_ns": 113823667,
+            "count": 46,
+            "worst_start_ns": 3245889849292
+          },
+          "low": {
+            "longest_ns": 21475750,
+            "total_ns": 94485577,
+            "count": 52,
+            "worst_start_ns": 3248671266125
+          },
+          "unknown": {
+            "longest_ns": 4838333,
+            "total_ns": 4838333,
+            "count": 1,
+            "worst_start_ns": 3243865755000
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "pmgr": {
+          "high": {
+            "longest_ns": 22106250,
+            "total_ns": 118551293,
+            "count": 47,
+            "worst_start_ns": 3245889808125
+          },
+          "low": {
+            "longest_ns": 21453250,
+            "total_ns": 94442910,
+            "count": 52,
+            "worst_start_ns": 3248671266125
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 4790542,
+            "total_ns": 4790542,
+            "count": 1,
+            "worst_start_ns": 3243865755000
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "frequency": {
+          "windows": 112,
+          "ticks": {
+            "1260": 1731165,
+            "3096": 69230848
+          },
+          "high_ticks": 0,
+          "floor_witnesses": 101,
+          "bound_ns": 435994917,
+          "cap_bound_ns": 264630000
+        },
+        "changes": 13,
+        "states": 13,
+        "selections": 196
+      },
+      "P1": {
+        "ack": {
+          "high": {
+            "longest_ns": 923750,
+            "total_ns": 13126005,
+            "count": 90,
+            "worst_start_ns": 3243887389292
+          },
+          "low": {
+            "longest_ns": 14019000,
+            "total_ns": 14019000,
+            "count": 1,
+            "worst_start_ns": 3244954158667
+          },
+          "unknown": {
+            "longest_ns": 8841125,
+            "total_ns": 8841125,
+            "count": 1,
+            "worst_start_ns": 3243865755000
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "pmgr": {
+          "high": {
+            "longest_ns": 8805583,
+            "total_ns": 21964338,
+            "count": 91,
+            "worst_start_ns": 3243865755000
+          },
+          "low": {
+            "longest_ns": 14060917,
+            "total_ns": 14060917,
+            "count": 1,
+            "worst_start_ns": 3244954116750
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 8805583,
+            "total_ns": 8805583,
+            "count": 1,
+            "worst_start_ns": 3243865755000
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "frequency": {
+          "windows": 112,
+          "ticks": {
+            "1260": 320321,
+            "3096": 129425031
+          },
+          "high_ticks": 0,
+          "floor_witnesses": 87,
+          "bound_ns": 458759875,
+          "cap_bound_ns": 150621375
+        },
+        "changes": 3,
+        "states": 3,
+        "selections": 192
+      }
+    },
+    {
+      "cap": 3756,
+      "duration_ns": 6000598916,
+      "P0": {
+        "ack": {
+          "high": {
+            "longest_ns": 664958,
+            "total_ns": 7832452,
+            "count": 47,
+            "worst_start_ns": 3255638114917
+          },
+          "low": {
+            "longest_ns": 4685458,
+            "total_ns": 4685458,
+            "count": 1,
+            "worst_start_ns": 3249865614292
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "pmgr": {
+          "high": {
+            "longest_ns": 664958,
+            "total_ns": 7832452,
+            "count": 47,
+            "worst_start_ns": 3255638114917
+          },
+          "low": {
+            "longest_ns": 4671041,
+            "total_ns": 4671041,
+            "count": 1,
+            "worst_start_ns": 3249865614292
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "frequency": {
+          "windows": 107,
+          "ticks": {
+            "3756": 129844365
+          },
+          "high_ticks": 0,
+          "floor_witnesses": 101,
+          "bound_ns": 354571375,
+          "cap_bound_ns": 151280125
+        },
+        "changes": 1,
+        "states": 1,
+        "selections": 107
+      },
+      "P1": {
+        "ack": {
+          "high": {
+            "longest_ns": 21907959,
+            "total_ns": 98243373,
+            "count": 95,
+            "worst_start_ns": 3254191643958
+          },
+          "low": {
+            "longest_ns": 28262125,
+            "total_ns": 111947542,
+            "count": 47,
+            "worst_start_ns": 3254706118417
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "pmgr": {
+          "high": {
+            "longest_ns": 21884834,
+            "total_ns": 98117789,
+            "count": 95,
+            "worst_start_ns": 3254191610583
+          },
+          "low": {
+            "longest_ns": 28235916,
+            "total_ns": 111855292,
+            "count": 47,
+            "worst_start_ns": 3254706118417
+          },
+          "unknown": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_cap": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          },
+          "above_hardware": {
+            "longest_ns": 0,
+            "total_ns": 0,
+            "count": 0,
+            "worst_start_ns": null
+          }
+        },
+        "frequency": {
+          "windows": 107,
+          "ticks": {
+            "1260": 1986304,
+            "2352": 9645,
+            "3756": 64900218
+          },
+          "high_ticks": 0,
+          "floor_witnesses": 90,
+          "bound_ns": 950010458,
+          "cap_bound_ns": 198739708
+        },
+        "changes": 9,
+        "states": 9,
+        "selections": 293
+      }
+    }
+  ],
+  "whole": {
+    "P0": {
+      "windows": 221,
+      "nonempty_matched": 217,
+      "unmatched": [],
+      "no_rate_bound_ns": 435994917,
+      "rate_bound_ns": 264630000,
+      "rate_multiplier": 1,
+      "first_state_after_clear_ns": 21277125,
+      "first_offline_after_restore_ns": 3667411458,
+      "demand_at_clear": 4512,
+      "last_state_at_clear": 3756,
+      "high": {
+        "longest_ns": 22106250,
+        "total_ns": 126383745,
+        "count": 94,
+        "worst_start_ns": 3245889808125
+      },
+      "low": {
+        "longest_ns": 21453250,
+        "total_ns": 99113951,
+        "count": 53,
+        "worst_start_ns": 3248671266125
+      }
+    },
+    "P1": {
+      "windows": 221,
+      "nonempty_matched": 218,
+      "unmatched": [],
+      "no_rate_bound_ns": 950010458,
+      "rate_bound_ns": 198739708,
+      "rate_multiplier": 1,
+      "first_state_after_clear_ns": 1459728458,
+      "first_offline_after_restore_ns": null,
+      "demand_at_clear": 4512,
+      "last_state_at_clear": 3756,
+      "high": {
+        "longest_ns": 21884834,
+        "total_ns": 120082127,
+        "count": 186,
+        "worst_start_ns": 3254191610583
+      },
+      "low": {
+        "longest_ns": 28235916,
+        "total_ns": 125916209,
+        "count": 48,
+        "worst_start_ns": 3254706118417
+      }
+    },
+    "either_high": {
+      "longest_ns": 22106250,
+      "total_ns": 241675330,
+      "count": 279,
+      "worst_start_ns": 3245889808125
+    },
+    "above_software_cap": {
+      "longest_ns": 8805583,
+      "total_ns": 8805583,
+      "count": 1,
+      "worst_start_ns": 3243865755000
+    },
+    "max_pmgr_mhz": 4512,
+    "down_intents": 2,
+    "pmgr_confirmed_changes": 26,
+    "observed_within_deadline": true
+  },
+  "recovery_samples": 10,
+  "P0_after": [
+    1260,
+    1512,
+    1800,
+    2088,
+    2352,
+    3948,
+    4104,
+    4416,
+    4512
+  ],
+  "P1_after": [
+    1260,
+    1512,
+    1800,
+    2088,
+    2352,
+    2616,
+    2868,
+    3096,
+    3300,
+    3468,
+    3624,
+    3756,
+    3828,
+    3888,
+    3948,
+    3996,
+    4044,
+    4104,
+    4416,
+    4512
+  ]
+}

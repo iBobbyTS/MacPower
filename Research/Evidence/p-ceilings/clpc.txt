@@ -1,0 +1,29 @@
+Mac16,5   26A434   AppleT6041CLPC
+内核缓存 IM4P SHA-384  6eed45a17d28a52db187fb5e936a69f7c697994e3afdec9b56693247a648ba21362ca0058a57c6c94753fea7b50df8ea
+
+系统策略分派表（静态核对）
+  LowPowerMode
+  GameMode
+  SustainableMode
+  HotInPocketMode
+  DockMode    此构建的设置分支返回不支持
+  TaskingMode
+  ContextualPowerMode    此构建的设置分支返回不支持
+  IntelligentBatteryLifeMode    此构建的设置分支返回不支持
+  AssistantMode
+  DeviceOrientationMode
+  DeviceThermalMode
+
+按频率换算每簇约束的属性（普通运行时更新条件）
+  #cpu-hip-frequency-max    未发布，未通过
+  #cpu-low-power-frequency-max    未发布，未通过
+  #cpu-lpgm-freq-max    未发布，未通过
+
+普通属性更新条件
+  已核对 723 项，CPU 相关 282 项，CPU 相关通过 0 项。
+  以下 5 项通过普通属性的前置检查，不能据此推断写入会产生预期效果。
+  #clpc-analysis-level
+  #clpc-profile-level
+  #clpc-start-trace
+  !clpc-dev-intrs-timeout
+  #clpc-aon-ptd-budgets-w2r

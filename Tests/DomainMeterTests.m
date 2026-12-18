@@ -1,7 +1,7 @@
 // 离线测试只用内存中的通道描述、频表和计数。
 #define MP_DOMAIN_TEST
 #import "../Sources/PowerSurvey/DomainTelemetry.m"
-#import "../Research/DomainMeter.m"
+#import "../Research/PowerSurvey/DomainMeter.m"
 #include <assert.h>
 int main(void) {
   @autoreleasepool {

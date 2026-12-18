@@ -2,6 +2,8 @@
 
 适用范围为 Mac16,5，M4 Max 10P + 4E、32 核 GPU，macOS 27.0.1（26A434）。本机 SIP 已经关闭。驱动结论来自该构建的内核缓存、设备树、活动服务与实测。其他机型、其他构建以及重新开启 SIP 后的行为都需要独立核对。
 
+早期的固定请求实验与 [后来的动态跟随实验](follow-and-recovery.md) 分开记录。GPU 可核对[完整负载窗口](../../Research/Evidence/gpu-targets.csv)和[包括中断的尝试](../../Research/Evidence/gpu-attempts.csv)。
+
 ## 三条路径
 
 |对象|能直接观测|能单独设置什么|仍缺的保证|
@@ -18,7 +20,7 @@
 
 - `#cpu-effic-groups-max-freq-e` 走线程组限制器，按频点转换控制量。它没有通过普通运行时更新条件，作用范围也不满足整簇用户上限。`#cpu-upo-frequency-min-e` 是下限候选。`#cpu-island-max-frequency-0` 交给偏好管理器，不能把编号 0 当成 E 簇证据。
 - `#cpu-perf-fixed-cluster-0` 的处理函数把簇号 0 传给 `setFixedFrequency` 和 `requestFixedFrequency`。本机没有发布它，普通更新条件也不通过。PMGR 会依据性能域名称生成固定请求键。首次按名称读取 `ApplePMGRECPUFixedFreq` 没有返回值。经授权用管理员身份请求自动后，该键开始返回 0。后续独立写入与清零均有驱动读回和频点驻留佐证。解除后该键仍可读为 0。初始缺失本身不能当作已确认的自动状态。
-- `ApplePMGR::_handleCPUPerfStateRequest` 在有固定请求时选择该固定值。这个分支没有按用户上限与原厂请求逐次取小。监护程序可以在检测到异常后解除请求，无法保证原厂每一次更低选档都优先。E 核短测全程两组 P 核固定请求均为 0。详见[本机分档验证](../outputs/domain-validation/README.md)。
+- `ApplePMGR::_handleCPUPerfStateRequest` 在有固定请求时选择该固定值。这个分支没有按用户上限与原厂请求逐次取小。监护程序可以在检测到异常后解除请求，无法保证原厂每一次更低选档都优先。E 核短测全程两组 P 核固定请求均为 0。详见[本机分档验证](../../Research/Evidence/e-fixed.csv)。
 - `DVFManager::getCurrentEffectiveLimit` 是读取已有合并限制的路径。选档还依赖当时的需求等输入。即使知道上限，也无法从中还原每次需求。原厂 2376 条 E 簇记录在同一 2592 MHz 上限下覆盖所有七档。
 
 对全核浮点负载，E 簇能耗占比决定了单独限制 E 能带来的直接收益上界。只把该簇测得的能耗视为可消除部分已经极其乐观，实际降低频率仍会耗电，负载转移与延长运行时间还会改变整机能耗。轻任务与后台工作不能套用全核浮点结果。

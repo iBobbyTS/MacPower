@@ -1,0 +1,7 @@
+P,method,nonzero,cancelled,different_at_commit,above_at_commit,already_different_at_sample,high_ms,low_ms,total_high_ms,total_low_ms
+0,observed,14,0,4,4,2,22.10625,21.45325,126.383745,99.113951
+0,cancel_raise,8,3,1,1,0,16.211417,21.45325,67.864162,99.113951
+0,cancel_change,8,3,1,1,0,16.211417,21.45325,67.864162,99.113951
+1,observed,12,0,4,2,2,21.884834,28.235916,120.082127,125.916209
+1,cancel_raise,10,2,2,0,1,19.631917,28.235916,97.963918,144.443458
+1,cancel_change,8,2,1,0,0,19.631917,28.235916,102.165918,111.855292

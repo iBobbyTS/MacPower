@@ -1,0 +1,8 @@
+本机构建,设备树参数,运行时属性,模板已绑定,模板有效,本机设备树有值,本机服务发布
+26A434,dvd-period-us,AppleARMPerformanceControllerDVDPeriodUS1,否,否,否,否
+26A434,dvd-threshold-us,AppleARMPerformanceControllerDVDThresholdUS1,否,否,否,否
+26A434,dvd-factor,AppleARMPerformanceControllerDVDFactor1,否,否,否,否
+26A434,dvd-factor,AppleARMPerformanceControllerDVDFactor1-slowloop,否,否,否,否
+26A434,dvd-factor,AppleARMPerformanceControllerDVDFactor1-hip,否,否,否,否
+26A434,dvd-factor,AppleARMPerformanceControllerDVDFactor1-upo,否,否,否,否
+26A434,dvd-factor,AppleARMPerformanceControllerDVDFactor1-lpm,否,否,否,否

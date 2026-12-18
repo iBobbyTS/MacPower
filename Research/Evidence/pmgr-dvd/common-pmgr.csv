@@ -1,0 +1,26 @@
+ApplePMGR 方法,指令条数,反汇编文本差异,已核对为同节同偏移的取址差异,其余差异
+"ApplePMGR::_adjustDVDCredits(ApplePMGR::CPUComplex*, unsigned long long)",29,0,0,0
+"ApplePMGR::_applyParam(ApplePMGR::Param, bool)",252,2,2,0
+ApplePMGR::_applyValidParamDVDFactors(),29,2,2,0
+ApplePMGR::_cpuComplexInit(ApplePMGR::CPUComplex*),1319,124,124,0
+"ApplePMGR::_cpuIdle(ApplePMGR::CPUCore*, bool, unsigned long long*)",596,6,6,0
+"ApplePMGR::_cpuIdle(unsigned int, unsigned int, bool, unsigned long long*)",18,0,0,0
+ApplePMGR::_cpuIdleInit(ml_processor_info*),44,4,4,0
+"ApplePMGR::_cpuIdleTimer(ApplePMGR::CPUCore*, unsigned long long*)",97,0,0,0
+ApplePMGR::_cpuIdleTimerTickle(ApplePMGR::CPUComplex*),51,2,2,0
+ApplePMGR::_cpuIdleTimerTickleXCall(void*),43,0,0,0
+ApplePMGR::_getDVDLimitState(ApplePMGR::DVD*),8,0,0,0
+ApplePMGR::_getPerformanceLimit(ApplePMGR::CPUComplex*),109,2,2,0
+ApplePMGR::_getPerformanceLimit(unsigned int),21,0,0,0
+"ApplePMGR::_handleCPUPerfStateRequest(ApplePMGR::CPUComplex*, unsigned int, bool)",99,0,0,0
+"ApplePMGR::_handleCPUPerfStateRequest(unsigned int, unsigned int, bool)",21,0,0,0
+ApplePMGR::_paramDVDFactorsValid(),23,2,2,0
+ApplePMGR::_publishNubs(IORegistryEntry*),284,24,24,0
+ApplePMGR::_resetDVD(ApplePMGR::CPUComplex*),556,70,70,0
+"ApplePMGR::_updateCPUComplexPerfState(ApplePMGR::CPUComplex*, unsigned char, bool, unsigned char)",301,6,6,0
+ApplePMGR::getParamValue(ApplePMGR::Param),19,0,0,0
+ApplePMGR::initDriver(IOService*),8146,441,441,0
+ApplePMGR::restoreHW(bool),271,2,2,0
+ApplePMGR::setProperties(OSObject*),621,12,12,0
+ApplePMGR::start(IOService*),990,67,67,0
+ApplePMGR::validParam(ApplePMGR::Param),20,0,0,0
