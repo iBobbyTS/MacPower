@@ -38,7 +38,7 @@ static kern_return_t fakeWrite(io_service_t service, CFTypeRef val) {
   return 0;
 }
 static void mockState(NSMutableDictionary *d) {
-  d[@"source"] = scenario >= 5 ? @"battery" : @"AC";
+  d[@"source"] = (scenario >= 5 && scenario != 8) ? @"battery" : @"AC";
   d[@"batteryPresent"] = @YES;
   if (scenario == 4) d[@"speedLimitPct"] = @80;
 }
@@ -105,6 +105,13 @@ int main(int argc,char **argv) {
   assert(openAudit(argv[1],getuid()));
   @autoreleasepool {
     (void)connectGPU; (void)stop;
+    NSDictionary *probes=@{@"cpuVisiblePeakC": @79, @"lidClosed": @0};
+    assert(requiredSensors(probes,1,0));  // no PSTR or optional fan dependency
+    assert(!requiredSensors(probes,1,42));
+    assert(!requiredSensors(@{@"lidClosed": @0},1,0));
+    assert(!requiredSensors(@{@"cpuVisiblePeakC":@79},1,0));
+    assert(!requiredSensors(@{@"cpuVisiblePeakC":@79,@"batteryMaxC":@42},0,42));
+    assert(requiredSensors(@{@"cpuVisiblePeakC":@79,@"batteryMaxC":@39},0,42));
     Targets next = {3096,3096,1788,25000};
     for(int i=5;i<=50;i++) assert(allowed(3096,1788,i*1000));
     assert(!allowed(3095,0,baseline) && !allowed(0,2592,baseline) &&
@@ -135,6 +142,8 @@ int main(int argc,char **argv) {
     allowBattery=YES;
     assert(!apply(&have,next));
     scenario=0;
+    assert(!check(have));
+    scenario=8; // IOPS reports battery, second snapshot already reports AC.
     assert(!check(have));
     scenario=6;
     assert(check(have)==16 && releaseOwned() && equal(current(),stock));
@@ -204,9 +213,47 @@ int main(int argc,char **argv) {
     if (worker==0) { sleep(3); _exit(0); }
     assert(supervise(worker)==80 && releaseOwned() && cpu[1]==0 && !mockHold);
     have=reset(0);
+    shared->hold=false; armed=false; online=topologyUnknown; mockHold=0;
+    origin=ticks()-109000000; mockMask=8191;
+    assert(!prepareCPU(have,true) && !mockHold && !changes);
+    mockMask=16383;
+    assert(!prepareCPU(have,true) && mockHold && !armed && !changes);
+    heldAt=ticks()-72000000;
+    uint64_t begin=stamp()-2900000000;
+    for(int i=0;i<22;i++) observeOnlineWindow(begin+i*100000000ULL,true);
+    assert(confirmedOnline());
+    observeOnlineWindow(begin+2200000000ULL,false);
+    assert(!confirmedOnline());
+    for(int i=23;i<=44;i++) observeOnlineWindow(begin+i*100000000ULL,true);
+    assert(confirmedOnline());
+    observeOnlineWindow(begin+4800000000ULL,true);
+    assert(!confirmedOnline());
+    for(int i=49;i<=70;i++) observeOnlineWindow(begin+i*100000000ULL,true);
+    for(int i=0;i<5;i++) observeTemperature(true,true,63+i);
+    lastHealth=stamp(); selected[0]=selected[1]=((ticks()-100)<<5)|19;
+    selected[2]=((ticks()-100)<<5)|6;
+    assert(!prepareCPU(have,true) && armed && !gate(true) && !changes);
+    mockHold=0;assert(gate(true)==41);mockHold=1;
+    mockMask=8191;assert(gate(true)==41);mockMask=16383;
+    uint64_t offline[]={ticks(),1,0,0,0};
+    topology(offline);
+    assert(!confirmedOnline() && invalid && gate(true)==41 && !changes);
+    assert(releaseOwned() && !heldSnapshot);
+    puts("PASS  无拓扑事件的满载预检、断样失效、缺核、保持丢失及明确离线");
+    have=reset(0);
+    origin=0;
     shared->hold=false; armed=false;
     assert(prepareCPU(have,true)==0 && !armed);
     origin=ticks()-109000000;
+    online=0; mockHold=0;
+    assert(!prepareCPU(have,true) && !mockHold && !armed && !shared->hold && !changes);
+    uint64_t transition[]={ticks(),0,3,0,0};
+    topology(transition);
+    assert(!prepareCPU(have,true) && !mockHold && !changes);
+    transition[0]=ticks();
+    transition[2]=7;
+    topology(transition);
+    mockHold=1;
     assert(prepareCPU(have,true)==18 && mockHold==1);
     mockHold=0;
     assert(prepareCPU(have,true)==0 && mockHold==1 && !armed);
@@ -221,8 +268,100 @@ int main(int argc,char **argv) {
     assert(refreshed && clean==5);
     lastHealth=stamp(); selected[0]=selected[1]=((ticks()-100)<<5)|19;
     selected[2]=((ticks()-100)<<5)|6;
+    prepareTrace=true;
+    observePreflightGPU(@{@"gpuSensorCount":@43,@"gpuVisiblePeakC":@81});
+    assert(!prepareCPU(have,true) && !armed && !changes && shared->hold);
+    observePreflightGPU(@{@"gpuSensorCount":@44,@"gpuMeanC":@74});
+    assert(!prepareCPU(have,true) && !armed && !changes);
+    observePreflightGPU(@{@"gpuSensorCount":@44,@"gpuMeanC":@74,@"gpuPeakC":@78});
     assert(!prepareCPU(have,true) && armed && !gate(true) && releaseOwned());
+    prepareTrace=false;
+    puts("PASS  GPU 尚缺温度时不允许 CPU 首次写入，完整预检后才能继续");
     puts("PASS  全档双簇独立跟随、选档失效、原厂保护、在线预检、超时监护和中途恢复");
+    int pair[2];
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,pair));
+    have=reset(0);
+    assert(!apply(&have,next));
+    DomainCycle cycle={.goal=next};
+    uint64_t pauseFrame[]={stamp(),MPDomainPause,0,0};
+    uint64_t resumeFrame[]={stamp(),MPDomainResume,0,0};
+    uint64_t command[]={stamp(),3096,1788,25000};
+    assert(receiveGoal(pair[1],&cycle,&have,pauseFrame)==24); // opt in only
+    observeReturns=prepareTrace=true;
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==24);
+    assert(!receiveGoal(pair[1],&cycle,&have,pauseFrame));
+    uint64_t receipt[2]={0};
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    assert(receipt[0] && receipt[0]==cycle.returnedAt && !receipt[1] && !armed && !mockHold);
+    assert(equal(current(),stock) && equal(cycle.goal,stock) && equal(have,stock));
+    int atRest=changes;
+    assert(!receiveGoal(pair[1],&cycle,&have,command));
+    assert(!receiveGoal(pair[1],&cycle,&have,pauseFrame));
+    struct pollfd untouched={.fd=pair[0],.events=POLLIN};
+    assert(!poll(&untouched,1,0) && changes==atRest && equal(cycle.goal,stock));
+    resumeFrame[2]=receipt[0];
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==24); // stale timestamp
+    resumeFrame[0]=stamp();
+    resumeFrame[2]++;
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==24); // wrong receipt
+    resumeFrame[2]=receipt[0];
+    restriction=true;
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==16);
+    restriction=false;invalid=true;
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==41);
+    invalid=false;gpu=18000;
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==18);
+    gpu=baseline;
+    assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame));
+    assert(equal(cycle.goal,stock) && !cycle.returnedAt && changes==atRest && !armed);
+    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==24);
+    assert(!receiveGoal(pair[1],&cycle,&have,command) && equal(cycle.goal,next));
+    online=0;origin=ticks()-109000000;
+    assert(!prepareCPU(have,true) && !shared->hold && !armed && changes==atRest);
+    transition[0]=ticks();topology(transition);
+    assert(!prepareCPU(have,true) && shared->hold && !armed && changes==atRest);
+    assert(!prepareCPU(have,true) && !armed && changes==atRest);
+    assert(releaseOwned());
+    for(int cause=46;cause<=47;cause++) {
+      have=reset(0);
+      assert(!apply(&have,next));
+      cycle=(DomainCycle){.goal=next};
+      assert(!enterObservation(pair[1],&cycle,&have,cause));
+      assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt && receipt[1]==(uint64_t)cause);
+      assert(equal(current(),stock) && !armed && !mockHold && !clean && !refreshed && !gpuReadyForCPU);
+    }
+    have=reset(0);
+    cycle=(DomainCycle){.goal=next};
+    assert(!apply(&have,next));
+    gpu=14000;
+    assert(enterObservation(pair[1],&cycle,&have,46)==22 && !cycle.returnedAt && gpu==14000);
+    assert(!poll(&untouched,1,0));
+    close(pair[0]);close(pair[1]);
+    // Close the stock-only peer during the verified return. No write can be
+    // queued after cancellation and there is no expired heartbeat.
+    int cancelled[2], ignorePipe=1;
+    assert(!socketpair(AF_UNIX,SOCK_STREAM,0,cancelled));
+    assert(setsockopt(cancelled[1],SOL_SOCKET,SO_NOSIGPIPE,&ignorePipe,sizeof ignorePipe)==0);
+    have=reset(0);
+    assert(!apply(&have,next));
+    cycle=(DomainCycle){.goal=next};
+    close(cancelled[0]);
+    pauseFrame[0]=stamp();
+    int lost=receiveGoal(cancelled[1],&cycle,&have,pauseFrame);
+    assert(lost==clientClosed);
+    assert(stamp()<deadline && !cycle.returnedAt && !armed && !shared->hold && !mockHold);
+    assert(equal(current(),stock) && equal(cycle.goal,stock) && equal(have,stock));
+    printf("receipt after client close, code=%d, no heartbeat expiry, stock verified\n",lost);
+    close(cancelled[1]);
+    // EBADF is a protocol failure, never a confirmed peer close or timeout.
+    have=reset(0);
+    assert(!apply(&have,next));
+    cycle=(DomainCycle){.goal=next};
+    assert(enterObservation(-1,&cycle,&have,46)==24 && !cycle.returnedAt);
+    assert(equal(current(),stock) && !armed && !mockHold);
+    puts("PASS  归还已确认后主动断连、其他回执错误与真实心跳超时分别处理");
+    observeReturns=prepareTrace=false;
+    puts("PASS  保护归还后被动跟踪、双向确认、旧帧隔离、冲突退出与二次预检");
     int fds[2];
     assert(!socketpair(AF_UNIX,SOCK_STREAM,0,fds));
     have=reset(0);

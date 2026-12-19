@@ -11,6 +11,8 @@ Monitor your Mac’s power draw and temperature from the menu bar. Set separate 
   <img src="docs/images/automatic.png" width="46%" alt="Automatic adjustment with an 80°C temperature target and a 37 W system power target on battery">
 </p>
 
+**In the development build** — Choose whole-system power or combined CPU and GPU power in Settings → Power target. In whole-system mode, MacPower deducts the estimated power used by other components before adjusting the CPU and GPU. The linked 0.9.0 download predates this feature.
+
 - **Manual control (手动控制)** — Set frequency limits for P-cores and E-cores independently. Adjust the GPU power target from 5 to 50 W in 1 W steps. Move any slider all the way to the right to return that component to macOS.
 - **Automatic adjustment (自动调整)** — Target the higher of the CPU and GPU average temperatures, set a total system power target, and reserve some of your charger’s capacity. You can set a separate target for battery use. For example, reserving 5 W on a 65 W charger gives a 60 W system target. MacPower steps down when usage stays above the target and gradually steps back up when there’s room.
 

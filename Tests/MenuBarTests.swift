@@ -28,7 +28,19 @@ func fixture(_ t: Double = 0, w: Double = 33, temp: Double = 66) -> Sample {
             "PPMPerfMax": 65536, "CLTMPerfMax": 65536, "gpuActive": 0.2, "P0": f, "P1": f, "E": e,
         ], time: t)
     sample.gpu = 26
+    sample.cpu = 24
     return sample
+}
+
+// 反馈发生在上次请求的实际读回之后，测试必须显式给出硬件响应。
+private func acknowledged(_ sample: Sample, _ request: DomainRequest) -> Sample {
+    var r = sample
+    r.p0Fixed = request.p
+    r.p1Fixed = request.p
+    r.eFixed = request.e
+    r.gpuTarget = request.gpu.mW
+    r.clusterHold = (request.p == 0 && request.e == 0) ? 0 : 1
+    return r
 }
 
 func settingsTests(_ c: Settings, _ dir: URL) throws {
@@ -68,10 +80,10 @@ func settingsTests(_ c: Settings, _ dir: URL) throws {
     check(reading.diagnosticLine.contains("rpm=1340.0,1460.0"), "双风扇日志")
     var auto = c
     auto.automaticActuator = .system
-    for key: Rule in [.pAbove, .eAbove, .package, .adapterMargin] { auto[key].enabled = true }
+    for key: Rule in [.pAbove, .eAbove, .adapterMargin] { auto[key].enabled = true }
     check(
         auto.controlSummary
-            == "较高均温 80 °C, 整机功率 60 W, 封装功率 35 W, 充电器预留 5 W, P 核超过 3756 MHz 达 65 %, E 核超过 2592 MHz 达 65 %",
+            == "较高均温 80 °C, 整机功率 60 W, 充电器预留 5 W, P 核超过 3756 MHz 达 65 %, E 核超过 2592 MHz 达 65 %",
         "全部自动条件按顺序列出")
     auto[.drain].enabled = true
     auto[.drainDelay] = 2
@@ -150,7 +162,6 @@ func modeSelectionTests(_ defaults: Settings, _ dir: URL) throws {
     c.automaticActuator = .system
     c.gpu = .balanced
     c[.adapterMargin] = Limit(enabled: true, value: 5)
-    c[.package].enabled = true
     c[.pAbove].enabled = true
     check(c.activeTargets.isEmpty && c.actuator == .gpu, "手动隔离全部反馈条件和整机路径")
     var hot = fixture(0, w: 120, temp: 85)
@@ -162,16 +173,16 @@ func modeSelectionTests(_ defaults: Settings, _ dir: URL) throws {
         let a = g.update(hot)
         check(a.request.gpu == .balanced && a.state == .manual, "手动模式不会因自动目标降档")
     }
-    hot.cpuPeak = 111
+    hot.cpuPeak = 114
     hot.time += 1
     check(g.update(hot).stop && g.update(hot).request == .stock, "手动仍受热点保护")
     c.mode = .automatic
     check(c.actuator == .system && c.activeTargets.contains(.pAbove), "自动恢复整机设置")
-    check(c.machineBudget(hot) == nil, "启用预留时不猜测未知额定功率")
+    check(ActivePolicy(c, hot).displayTarget == 60, "未知额定功率不干扰明确功率目标")
     c[.machine].value = 55
-    check(c.machineBudget(fixture()) == 55, "整机目标更低")
+    check(ActivePolicy(c, fixture()).displayTarget == 55, "整机目标更低")
     c[.machine].value = 85
-    check(c.machineBudget(fixture()) == 60, "预留目标更低")
+    check(ActivePolicy(c, fixture()).displayTarget == 60, "预留目标更低")
     c.automaticActuator = .gpu
     check(c.gpuCap == .stock && c.manualGPU == .balanced, "自动上限独立于手动档")
     c = defaults
@@ -180,7 +191,44 @@ func modeSelectionTests(_ defaults: Settings, _ dir: URL) throws {
     check(Governor.canStart(fixture(), c, now: 0) != nil, "无目标不启动自动调节")
     let url = dir.appendingPathComponent("legacy.json")
     var previous = try JSONSerialization.jsonObject(with: JSONEncoder().encode(defaults)) as! [String: Any]
+    // 旧版三域同时启用两个热点保护时，保留已启用的更严格阈值。
+    var v8 = previous
+    var older = v8["limits"] as! [String: Any]
+    older["followMean"] = older.removeValue(forKey: "cpuMean")
+    v8["version"] = 8
+    for (general, following, enabled, value) in [(true,true,true,94), (false,true,true,94),
+                                                  (true,false,true,108), (false,false,false,108)] {
+        older["cpuPeak"] = ["enabled": general, "value": 108]
+        older["followPeak"] = ["enabled": following, "value": 94]
+        v8["limits"] = older
+        try JSONSerialization.data(withJSONObject: v8).write(to: url)
+        let migrated = try Settings.load(url)
+        check(migrated[.cpuPeak] == Limit(enabled: enabled, value: value), "旧热点设置合并")
+        check(DomainChannel.parameters(migrated)[3].intValue == (enabled ? value : 0), "工作进程接收同一阈值")
+    }
+    previous.removeValue(forKey: "powerScope")
+    var legacy = previous["tuning"] as! [String: Int]
+    for key in ["handbackGap", "recoveryDelay", "retryLimit", "meterLagMS", "powerMargin", "leadMS"] {
+        legacy.removeValue(forKey: key)
+    }
+    previous["tuning"] = legacy
     var priorLimits = previous["limits"] as! [String: Any]
+    priorLimits["followMean"] = priorLimits.removeValue(forKey: "cpuMean")
+    priorLimits["followPeak"] = priorLimits["cpuPeak"]
+    priorLimits.removeValue(forKey: "gpuMean")
+    priorLimits["package"] = ["enabled": false, "value": 35]
+    previous["version"] = 7
+    previous["limits"] = priorLimits
+    try JSONSerialization.data(withJSONObject: previous).write(to: url)
+    check(try Settings.load(url) == defaults, "旧版已关闭的封装功率不参与新版反馈")
+    var combined = previous
+    var enabled = priorLimits
+    enabled["package"] = ["enabled": true, "value": 35]
+    enabled["machine"] = ["enabled": false, "value": 60]
+    combined["limits"] = enabled
+    try JSONSerialization.data(withJSONObject: combined).write(to: url)
+    let converted = try Settings.load(url)
+    check(converted.powerScope == .cpuGPU && converted[.machine].value == 35, "旧封装单目标转为可控域功率")
     priorLimits.removeValue(forKey: "followMean")
     priorLimits.removeValue(forKey: "followPeak")
     previous["limits"] = priorLimits
@@ -194,6 +242,8 @@ func modeSelectionTests(_ defaults: Settings, _ dir: URL) throws {
     try JSONSerialization.data(withJSONObject: previous).write(to: url)
     check(try Settings.load(url) == defaults && defaults[.gpuRaisePercent] == 95, "旧版默认 GPU 回升占比")
     var oldLimits = previous["limits"] as! [String: Any]
+    oldLimits.removeValue(forKey: "cpuMean")
+    oldLimits.removeValue(forKey: "gpuMean")
     oldLimits.removeValue(forKey: "followMean")
     oldLimits.removeValue(forKey: "followPeak")
     oldLimits.removeValue(forKey: "batteryMachine")
@@ -228,6 +278,8 @@ func modeSelectionTests(_ defaults: Settings, _ dir: URL) throws {
     oldLimits =
         (try JSONSerialization.jsonObject(with: JSONEncoder().encode(c)) as! [String: Any])["limits"]
         as! [String: Any]
+    oldLimits.removeValue(forKey: "cpuMean")
+    oldLimits.removeValue(forKey: "gpuMean")
     oldLimits.removeValue(forKey: "followMean")
     oldLimits.removeValue(forKey: "followPeak")
     oldLimits.removeValue(forKey: "batteryMachine")
@@ -260,7 +312,7 @@ func policyTests(_ defaults: Settings) {
         var s = fixture(Double(i), w: 40)
         s.gpuActive = 1
         let step = gov.update(s).step
-        check(step == (i < 18 ? 0 : i < 22 ? 1 : 2), "持续满载仍逐档回升")
+        check(step == (i < 19 ? 0 : i < 23 ? 1 : 2), "持续满载仍逐档回升")
     }
     var recovered = c
     recovered[.temperature].enabled = false
@@ -288,7 +340,7 @@ func policyTests(_ defaults: Settings) {
     s.gpuMean = 84
     check(s.temperature == 84, "温度取较高的一组")
     for edit: (inout Sample) -> Void in [
-        { $0.thermal = 1 }, { $0.source = "battery" }, { $0.batteryFault = true },
+        { $0.thermal = 1 }, { $0.source = "UPS" }, { $0.batteryFault = true },
         { $0.fixedConflict = true }, { $0.gpuPPM = 4500 }, { $0.gpuTarget = 20000 },
         { $0.gpuPPMPerf = 128 }, { $0.lidClosed = true }, { $0.batterySpread = 3 },
         { $0.supported = false }, { $0.lowPower = true }, { $0.gpuPeak = nil },
@@ -299,7 +351,7 @@ func policyTests(_ defaults: Settings) {
         check(Governor.canStart(bad, c, now: 0) != nil, "不可启动")
     }
     for edit: (inout Sample) -> Void in [
-        { $0.cpuPeak = 110 }, { $0.gpuPeak = 104 }, { $0.batteryMax = 46 },
+        { $0.cpuPeak = 114 }, { $0.gpuPeak = 105 }, { $0.batteryMax = 46 },
         {
             $0.fan1 = 0
             $0.gpuMean = 96
@@ -327,7 +379,7 @@ func policyTests(_ defaults: Settings) {
     g = Governor(c, initial: base)
     s = base
     s.adapter = 96
-    check(g.update(s).stop, "PD 改变退出")
+    check(!g.update(s).stop, "额定功率变化不退出")
     g = Governor(c, initial: base)
     _ = g.update(base)
     check(g.update(fixture(10)).stop, "时钟跨越")
@@ -340,7 +392,7 @@ func policyTests(_ defaults: Settings) {
         check((g.update(d).state == .safety) == (i == 2), "持续放电")
     }
     c[.adapterMargin].enabled = true
-    check(c.threshold(.adapterMargin, sample: base) == 60, "65W 预留 5W")
+    check(ActivePolicy(c, base).chargerBudget == 60, "65W 预留 5W")
     c[.cpuPeak].enabled = false
     c[.fanHot].enabled = false
     c.lidGuard = false
@@ -379,7 +431,7 @@ func modeTests(_ home: URL) throws {
     let mode = PowerModes(ac: 2, battery: 1)
     check(PowerModes.parse("Battery Power:\n powermode 1\nAC Power:\n powermode 2\n") == mode, "分别识别电源配置")
     check(PowerModes.parse("AC Power:\n lowpowermode 2") == nil, "拒绝沙盒残缺记录")
-    for test in ["exit", "release", "foreign", "expired", "fail", "auto", "continuous"] {
+    for test in ["exit", "release", "foreign", "expired", "fail", "auto", "continuous", "unplug"] {
         let channel = try ACChannel(parent: home)
         try channel.beat(lowPower: true)
         let ac = test == "auto" ? 0 : 2
@@ -398,7 +450,8 @@ func modeTests(_ home: URL) throws {
             pm_mock() {
               if [ "$1" = -g ] && [ "$2" = custom ]; then
                 printf 'Battery Power:\\n powermode 1\\nAC Power:\\n powermode %s\\n' "$state"
-              elif [ "$1" = -g ]; then echo "AC Power"
+              elif [ "$1" = -g ]; then
+                if [ '\(test)' = unplug ] && [ "$step" = 1 ]; then echo "Battery Power"; else echo "AC Power"; fi
               elif [ "$1" = -c ] && [ "$2" = powermode ]; then
                 echo "write=$3"
                 if [ '\(test)' = fail ]; then return 1; fi
@@ -413,6 +466,7 @@ func modeTests(_ home: URL) throws {
                 if [ "$step" -gt 2 ]; then exit 97; fi
                 return 0
               fi
+              if [ '\(test)' = unplug ] && [ "$step" -lt 3 ]; then return 0; fi
               if [ '\(test)' = foreign ]; then state=0; return 0; fi
               if [ '\(test)' = release ] && [ "$step" = 1 ]; then /bin/rmdir "$channel/low"; return 0; fi
               exit 0
@@ -443,7 +497,10 @@ func modeTests(_ home: URL) throws {
         if test == "continuous" {
             check(text.contains("still-running=1"), "跨过原截止时间仍有效，心跳中断时归还")
         }
-        if test == "foreign" || test == "fail" {
+        if test == "unplug" {
+            check(task.terminationStatus == 0 && changes == ["write=1", "write=\(ac)", "write=1", "write=\(ac)"]
+                && text.contains("verified"), "仅接电执行器拔电还原原 AC 设置，插回按原心跳继续")
+        } else if test == "foreign" || test == "fail" {
             check(task.terminationStatus != 0 && changes == ["write=1"], "不覆盖他人修改或失败 \(text)")
         } else if test == "expired" {
             check(task.terminationStatus == 30 && changes.isEmpty, "过期授权不写")
@@ -492,7 +549,7 @@ func standbyTests(_ defaults: Settings) {
         }
     }
     for mutate: (inout Sample) -> Void in [
-        { $0.visiblePeak = 110 }, { $0.warning = true }, { $0.batteryMax = 46 },
+        { $0.visiblePeak = 114 }, { $0.warning = true }, { $0.batteryMax = 46 },
         { $0.gpuPeak = 110 }, { $0.lidClosed = true }
     ] {
         var g = Governor(c, initial:s)
@@ -555,7 +612,7 @@ func partialTemperatureTests(_ defaults: Settings) {
         edit(&bad)
         check(!bad.canOnlyLower(c) && Governor.canStart(bad, c, now: bad.time) != nil, "非特定缺项继续拒绝")
     }
-    s.visiblePeak = 108
+    s.visiblePeak = 114
     g = Governor(c, initial: s)
     check(g.update(s).stop, "可见热点保护退出")
     c[.partialCPU].value = 75
@@ -587,7 +644,7 @@ func resultTests() {
     check(!failed.returned, "不相信先前成功的读回")
 }
 
-func indicatorTests() {
+func indicatorTests(_ defaults: Settings) {
     var status = ControlStatus()
     var sample = fixture()
     check(status.indicator == .idle, "启动白色")
@@ -603,6 +660,11 @@ func indicatorTests() {
     status.observe(sample, actuator: .gpu, requested: GPUCap.economy.index)
     sample.gpuPPM = 5000
     status.observe(sample, actuator: .gpu, requested: GPUCap.economy.index)
+    check(status.systemReason == nil, "读回只负责判定持有状态")
+    var guardState = Governor(defaults, initial: fixture())
+    let yielded = guardState.update(sample)
+    check(yielded.stop && yielded.reason.contains("原厂 GPU"), "控制器识别原厂 GPU 约束")
+    status.markYield(yielded.reason, confirmed: true)
     status.release()
     check(status.indicator == .yielded, "原厂目标收紧后退出仍保留红色")
     status.acknowledge()
@@ -628,17 +690,28 @@ func indicatorTests() {
     sample.lowPower = true
     sample.gpuTarget = 112899
     status.observe(sample, actuator: .gpu, requested: GPUCap.balanced.index)
-    check(status.indicator == .yielded, "同一拍低电量和外部改值")
+    check(status.indicator == .idle && status.systemReason == nil, "外部改值先取消持有状态")
+    var gov = Governor(defaults, initial: fixture())
+    let end = gov.update(sample)
+    check(end.stop && end.reason.contains("低电量"), "同一拍低电量由统一判据报告")
+    status.markYield(end.reason, confirmed: true)
+    check(status.indicator == .yielded && status.systemReason == end.reason, "状态显示保留实际退让原因")
 }
 
 func domainTests(_ defaults: Settings) throws {
     var guards = defaults
-    guards[.followMean].value = 82
-    guards[.followPeak].enabled = false
+    guards[.cpuMean].value = 82
+    guards[.cpuPeak].enabled = false
     guards[.battery].value = 39
     guards.lidGuard = false
     let params = DomainChannel.parameters(guards).map { $0.intValue }
-    check(params == [guards[.heartbeat], guards.supportsBattery ? 1 : 0, 82, 0, 39, 0], "后台服务传递独立保护和关闭状态")
+    check(params == [guards[.heartbeat], 7, 82, 0, 39, 0], "后台服务传递独立保护及自动归还确认")
+    guards[.retryLimit] = 0
+    check(DomainChannel.parameters(guards)[1].intValue == 3, "禁用重试后不保留观察连接")
+    guards.mode = .manual
+    check(DomainChannel.parameters(guards)[1].intValue == 1, "手动调节不支持自动重试")
+    check(StockReceipt(nanoseconds: 0, reason: 0) == nil && StockReceipt(nanoseconds: 1, reason: 16) == nil,
+          "无效时间戳或原厂限制不能充当可恢复回执")
     let lost = Outcome(actuator: .domains, status: 90, trace: "Helper 连接或签名校验失败", before: nil, after: nil)
     check(!lost.returned && !lost.verified, "失去后台服务回复不能宣称已归还")
     let failed = Outcome(actuator: .system, status: 90, trace: "", before: nil, after: nil)
@@ -671,17 +744,18 @@ func domainTests(_ defaults: Settings) throws {
     c[.gpuDwell] = 3
     var g = Governor(c, initial: fixture())
     check(g.update(fixture()).request == .stock, "自动冷启动")
-    let first = g.update(fixture(1, w: 88)).request
+    let first = g.update(fixture(1, w: 61)).request
     check(first == DomainRequest(p: 3300, e: 2532, gpu: GPUCap(mW: 34000)), "首次只要 CPU 降档即可，不强求 GPU 一起触顶")
     check(JointLevels.all.contains(first), "三域使用同一位置")
-    for i in 2...3 { check(g.update(fixture(Double(i), w: 90)).request == first, "防振荡") }
-    let lower = g.update(fixture(4, w: 90)).request
+    for i in 2...3 { check(g.update(acknowledged(fixture(Double(i), w: 61), first)).request == first, "防振荡") }
+    let lower = g.update(acknowledged(fixture(4, w: 61), first)).request
     check(lower == DomainRequest(p: 3096, e: 2532, gpu: .balanced), "跳过 33 W 和 32 W 的纯 GPU 调整")
-    var idle = fixture(5, w: 10)
+    var idle = acknowledged(fixture(5, w: 10), lower)
     idle.e.active = 0.01
     idle.p0.active = 0.05
     idle.p1.active = 0.01
     idle.gpu = 1
+    idle.cpu = 5
     check(g.update(idle).request == lower, "轻载保留当前控制")
     for i in 6...7 {
         idle.time = Double(i)
@@ -709,9 +783,13 @@ func domainTests(_ defaults: Settings) throws {
     active.eFixed = first.e
     active.thermal = 1
     status.observe(active, domains: first)
+    active.time = 9
+    let cause = g.update(active)
+    check(cause.stop && cause.reason.contains("系统热压力"), "控制器优先识别原厂限制")
+    status.markYield(cause.reason, confirmed: true)
     check(status.indicator == .yielded, "三域退让")
     var bad = fixture()
-    bad.cpuPeak = 110
+    bad.cpuPeak = 114
     bad.system = nil
     var probe = Governor(c, initial: fixture())
     check(probe.update(bad).stop, "已见保护优先于其他传感器缺项")
@@ -722,9 +800,9 @@ func domainTests(_ defaults: Settings) throws {
     manual.eMHz = 1788
     for edit: (inout Sample) -> Void in [
         { $0.thermal = 1 }, { $0.warning = true }, { $0.batteryMax = 43 },
-        { $0.cpuPeak = 111 }, { $0.gpuPeak = 101 }, { $0.lidClosed = true },
-        { $0.batterySpread = 6 }, { $0.lowPower = true }, { $0.source = "battery" },
-        { $0.adapter = 75 }, { $0.gpuPPM = 20000 },
+        { $0.cpuPeak = 114 }, { $0.gpuPeak = 105 }, { $0.lidClosed = true },
+        { $0.batterySpread = 6 }, { $0.lowPower = true }, { $0.source = "UPS" },
+        { $0.source = nil }, { $0.gpuPPM = 20000 },
     ] {
         var test = Governor(manual, initial: fixture())
         _ = test.update(fixture())
@@ -784,6 +862,8 @@ func jointTests(_ defaults: Settings) {
     c[.release] = 2
     c[.gpuDwell] = 3
     c[.cpuDwell] = 3
+    c.powerScope = .cpuGPU
+    c[.machine].value = 86
     for cap in [GPUCap.stock, .economy, GPUCap(mW: 5000)] {
         c.automaticGPU = cap
         var target = [DomainRequest]()
@@ -792,17 +872,19 @@ func jointTests(_ defaults: Settings) {
             if target.last != row { target.append(row) }
         }
         var t = 0.0
+        var confirmed = DomainRequest.stock
         func next(_ hot: Bool) -> Sample {
             var s = fixture(t, w: hot ? 100 : 20)
             t += 1
             s.p0.mhz = 4512
             s.p1.mhz = 4512
             s.gpu = 50
+            s.cpu = hot ? 48 : 28
             s.p0.active = hot ? 0.01 : 1
             s.p1.active = hot ? 0.01 : 1
             s.e.active = hot ? 0 : 1
             s.gpuActive = hot ? 0 : 1
-            return s
+            return acknowledged(s, confirmed)
         }
         let initial = next(true)
         var g = Governor(c, initial: initial)
@@ -810,19 +892,26 @@ func jointTests(_ defaults: Settings) {
         var actual = [DomainRequest]()
         for _ in 0...target.count * 4 {
             let a = g.update(next(true))
+            confirmed = a.request
             check(!a.stop && a.request.gpu.mW <= cap.mW, "联合档位受用户上限约束")
             if actual.last != a.request { actual.append(a.request) }
         }
-        check(actual == Array(target.reversed().drop(while: { $0.p == 4512 })), "持续超标不跳过有效档")
+        check(actual.last == target.first && actual.allSatisfy { target.contains($0) }, "跨档仍在曲线上且能到最低")
+        for (a, b) in zip(actual, actual.dropFirst()) {
+            check(a.p >= b.p && a.e >= b.e && a.gpu.mW >= b.gpu.mW && a != b, "持续压力单调降低")
+        }
         actual = [actual.last!]
         for _ in 0...target.count * 4 {
             let a = g.update(next(false))
+            confirmed = a.request
             check(!a.stop && a.request.p != 0 && a.request.e != 0 && a.request.gpu != .stock, "回升保持控制")
             if actual.last != a.request { actual.append(a.request) }
         }
         check(actual == target, "满载冷却逐档回升，跳过封顶重复值")
     }
     c.automaticGPU = .stock
+    c.powerScope = .machine
+    c[.machine].value = 60
     var sparse = fixture(0, w: 90)
     sparse.p0.mhz = nil
     sparse.p1.mhz = nil
@@ -832,7 +921,10 @@ func jointTests(_ defaults: Settings) {
     _ = g.update(sparse)
     sparse.time = 1
     check(g.update(sparse).request == DomainRequest(gpu: GPUCap(mW: 5000)), "缺频时只控制 GPU")
-    check(g.update(fixture(2, w: 90)).request == rows.first!, "最低档可加入恢复读数的簇")
+    let gpuFloor = DomainRequest(gpu: GPUCap(mW: 5000))
+    check(g.update(acknowledged(fixture(2, w: 90), gpuFloor)).request == gpuFloor, "读回当拍不重复按旧功率降档")
+    check(g.update(acknowledged(fixture(3, w: 90), gpuFloor)).request == gpuFloor, "整机差额仍包含换档前的读数")
+    check(g.update(acknowledged(fixture(4, w: 90), gpuFloor)).request == rows.first!, "整机表追上后最低档可加入恢复读数的簇")
     c.automaticActuator = .gpu
     var top = fixture(0, w: 90)
     top.gpu = 55
@@ -874,83 +966,80 @@ func effectiveStepTests(_ defaults: Settings) {
     first.p1.mhz = 4512
     first.cpu = 40
     first.gpu = 5
+    first.package = 50
     var controller = Governor(c, initial: first)
+    var original = DomainRequest.stock
     for t in 0...2 {
         first.time = Double(t)
         let result = controller.update(first)
         if t < 2 {
             check(result.request == .stock, "完整窗口和持续超标前不介入")
         } else {
-            check(
-                result.request == DomainRequest(p: 4416, e: 2532, gpu: GPUCap(mW: 49000)), "轻载 GPU 不把首次 CPU 请求拉到最低档"
-            )
+            original = result.request
+            check(original.p == 3468 && JointLevels.all.contains(original), "超出 3°C，从实测有效档跨档降温")
         }
     }
-    let original = DomainRequest(p: 4416, e: 2532, gpu: GPUCap(mW: 49000))
+    var pending = controller
     for t in 3...5 {
-        check(
-            controller.update(sample(t, 79, 5, p: 4416, e: 2532, cap: 49000)).request == original,
-            "40 W CPU 与 5 W GPU 目标内保持")
+        first.time = Double(t)
+        check(pending.update(first).request == original, "执行端尚在预检，不连续追降")
     }
-    var guardTest = controller
-    var emergency = sample(6, 83, 5, p: 4416, e: 2532, cap: 49000)
-    emergency.cpuPeak = 106
-    let stopped = guardTest.update(emergency)
-    check(stopped.stop && stopped.request == .stock && stopped.state == .safety, "热点保护优先于档位搜索")
-    check(controller.update(sample(6, 83, 5, p: 4416, e: 2532, cap: 49000)).request == original, "单次升温不调档")
-    let cooled = controller.update(sample(7, 83, 5, p: 4416, e: 2532, cap: 49000))
-    check(cooled.request == DomainRequest(p: 4104, e: 2532, gpu: GPUCap(mW: 47000)), "同一决策跳过纯 GPU 档，降低 P 核")
-    print("PASS  合成温度序列 CPU 40 W / GPU 5 W，目标 80°C，79°C 保持、83°C 持续超标 P 4416→4104、热点 106°C 归还")
-
-    // 独立验证 20 W 附近的量化边界。这里仅测试选择，不推断给定频点的实际发热。
-    c[.attack] = 0
-    var entry = fixture(0, temp: 83)
-    entry.p0.mhz = 2400
-    entry.p1.mhz = 2400
-    entry.e.mhz = 2352
-    entry.gpu = 22
-    entry.cpu = 17
-    var g = Governor(c, initial: entry)
-    _ = g.update(entry)
-    entry.time = 1
-    let initialRequest = g.update(entry).request
-    check(initialRequest == DomainRequest(p: 2352, e: 2352, gpu: GPUCap(mW: 22000)), "联合表进入 22 W 档")
-    func reading(_ t: Int, _ temp: Double, _ gpu: Double?, _ cap: Int = 20000) -> Sample {
-        var s = sample(t, temp, gpu, p: 2352, e: 2352, cap: cap)
-        s.cpu = 17
+    func settled(_ t: Int, _ temp: Double) -> Sample {
+        var s = sample(t, temp, 5, p: original.p, e: original.e, cap: original.gpu.mW)
+        s.clusterHold = 1
+        s.package = 50
         return s
     }
-    for t in 2...4 {
-        let a = g.update(reading(t, 83, 20.5, 22000))
-        check(a.request.gpu.mW == (t < 4 ? 22000 : 20000), "首次有效候选 20 W，遵守换档间隔")
+    for t in 3...5 {
+        check(controller.update(settled(t, 79)).request == original, "40 W CPU 与 5 W GPU 目标内保持")
     }
-    for gpu: Double? in [5, 19, 19.001, nil, .nan, 0] {
-        var low = g
-        for t in 5...7 {
-            let a = low.update(reading(t, 83, gpu))
-            if t < 7 {
-                check(a.request.gpu.mW == 20000, "跳档不绕过换档间隔")
-                continue
-            }
-            let expectedE = gpu == 19.001 ? 2352 : 2112
-            check(
-                a.request == DomainRequest(p: 2352, e: expectedE, gpu: GPUCap(mW: 19000)), "实测严格高于 19 W 才允许只改 GPU")
+    var guardTest = controller
+    var emergency = settled(6, 83)
+    emergency.cpuPeak = c[.cpuPeak].amount
+    let stopped = guardTest.update(emergency)
+    check(stopped.stop && stopped.request == .stock && stopped.state == .safety, "热点保护优先于档位搜索")
+    check(controller.update(settled(6, 83)).request == original, "单次升温不调档")
+    let cooled = controller.update(settled(7, 83))
+    check(cooled.request.p > 0 && cooled.request.p < original.p, "同一决策跳过纯 GPU 档，降低 P 核")
+    print("PASS  合成温度序列 CPU 40 W / GPU 5 W，目标 80°C，79°C 保持、83°C 持续超标降低 CPU、热点保护优先")
+
+    // 从 20 W 档直接测量量化边界。把功率误差控制在 0.1 mW 内，避免混入大步温控。
+    c[.attack] = 0
+    c[.powerMargin] = 0
+    c[.temperature].enabled = false
+    c.powerScope = .cpuGPU
+    c[.machine] = Limit(enabled: true, value: 42)
+    let from = DomainRequest(p: 2352, e: 2352, gpu: GPUCap(mW: 20000))
+    func adjacent(_ gpu: Double?, down: Bool) -> DomainRequest? {
+        var history = RollingWindow()
+        var s = sample(0, 70, gpu, p: 2352, e: 2352, cap: 20000)
+        s.cpu = (down ? 42.0001 : 36) - (gpu ?? 0)
+        s.package = 58
+        s.clusterHold = 1
+        history.add(s, maxGap: 3)
+        s.time = 1
+        history.add(s, maxGap: 3)
+        let answer = Regulation(history, s, c, partial: false)
+        return answer.candidate(config: c, sample: s, from: from, position: JointLevels.all.firstIndex(of: from))?.request
+    }
+    for gpu: Double? in [5, 19, 19.001, 0] {
+        let next = adjacent(gpu, down: true)!
+        if gpu == 19.001 {
+            check(next.gpu.mW == 19000 && next.p == from.p && next.e == from.e, "低于实测才允许单降 GPU")
+        } else {
+            check(next.p < from.p || next.e < from.e, "低功耗、缺样或刚好相等时须降低 CPU")
         }
     }
-    for gpu: Double? in [5, 18.999, 19, 19.99, nil] {
-        var up = g
-        for t in 5...7 {
-            let a = up.update(reading(t, 70, gpu))
-            if t < 7 {
-                check(a.request.gpu.mW == 20000, "回升等待")
-                continue
-            }
-            let near = (gpu ?? 0) >= 19
-            check(
-                a.request == DomainRequest(p: 2352, e: near ? 2352 : 2532, gpu: GPUCap(mW: near ? 21000 : 22000)),
-                "回升达 95% 可单升 GPU，否则找下一 CPU 档")
-        }
+    for gpu: Double? in [5, 18.999, 19, 19.99] {
+        let up = adjacent(gpu, down: false)!
+        let near = (gpu ?? 0) >= 19
+        check(up == DomainRequest(p: 2352, e: near ? 2352 : 2532, gpu: GPUCap(mW: near ? 21000 : 22000)),
+              "回升达 95% 可单升 GPU，否则找下一 CPU 档")
     }
+    var entry = fixture(0, temp: 83)
+    entry.gpu = 22
+    c[.machine].enabled = false
+    c[.temperature].enabled = true
     c[.gpuRaisePercent] = 80
     c.automaticGPU = GPUCap(mW: 22000)
     c.automaticActuator = .gpu
@@ -969,6 +1058,91 @@ func effectiveStepTests(_ defaults: Settings) {
     print("PASS  GPU 降档严格小于实测，回升 95% 和 80% 边界，缺测、间隔与无效档跳过")
 }
 
+func sourceSelectionTests(_ defaults: Settings) {
+    var connected = fixture(0, w: 68)
+    connected.adapter = 96
+    var battery = fixture(1, w: 68)
+    battery.source = "battery"
+    battery.adapter = nil
+    battery.batteryCurrent = -2400
+    for mode in [Actuator.domains, .gpu] {
+        var c = defaults
+        c.automaticActuator = mode
+        c[.temperature].enabled = false
+        c[.machine] = Limit(enabled: true, value: 100)
+        c[.adapterMargin] = Limit(enabled: true, value: 5)
+        check(ActivePolicy(c, battery).displayTarget == 100, "没有离电专项目标时沿用通用功率")
+        check(Governor.canStart(battery, c, now: 1) == nil, "通用目标可在电池供电时直接应用")
+        var g = Governor(c, initial: connected)
+        for (i, rating) in [96, 96, 96, 96, 94, 45, 140, nil, 20].enumerated() {
+            var s = connected
+            s.time = Double(i)
+            s.adapter = rating
+            let a = g.update(s)
+            let expected = min(100, (rating ?? 105) - 5)
+            check(!a.stop && ActivePolicy(c, s).displayTarget == Double(expected), "小幅变动和更换充电器都只更新预算")
+            if i >= 3 {
+                check(a.budget?.target == max(0, Double(expected - 18)), "充电器变化不清空连续功率窗口")
+            }
+        }
+        c.powerScope = .cpuGPU
+        c[.adapterMargin].enabled = false
+        c[.machine].value = 40
+        var direct = Governor(c, initial: connected)
+        for (i, rating) in [96, nil, 18, 140, 94, 60, 96].enumerated() {
+            var s = connected
+            s.time = Double(i)
+            s.adapter = rating
+            let a = direct.update(s)
+            check(!a.stop && a.budget?.target == 40, "纯 CPU + GPU 目标忽略额定功率变化与缺失")
+        }
+        var automatic = Governor(c, initial: connected)
+        for i in 0...8 {
+            var s = i % 2 == 1 ? battery : connected
+            s.time = Double(i)
+            check(!automatic.update(s).stop, "连续插拔不触发保护")
+        }
+        c[.machine].enabled = false
+        c[.adapterMargin].enabled = true
+        var only = Governor(c, initial: battery)
+        let idle = only.update(battery)
+        check(!idle.stop && idle.request == .stock && idle.state == .holding, "仅预留的策略拔电待命")
+        var unknown = connected
+        unknown.adapter = nil
+        unknown.time = 2
+        let waiting = only.update(unknown)
+        check(!waiting.stop && waiting.request == .stock && waiting.reason.contains("额定"), "协商时只暂停未就绪的目标")
+        unknown.time = 3
+        unknown.adapter = 96
+        check(!only.update(unknown).stop && ActivePolicy(c, unknown).chargerBudget == 91, "插回恢复预留")
+        c[.adapterMargin].value = 100
+        check(ActivePolicy(c, unknown).resolve(outside: 8) == 0, "预留超过额定值仍能给出零预算")
+    }
+    var manual = defaults
+    manual.mode = .manual
+    manual.pMHz = 3096
+    manual.eMHz = 1788
+    manual.gpu = .balanced
+    check(DomainChannel.parameters(manual)[1].intValue & 1 == 1 && DomainChannel.parameters(defaults)[1].intValue & 1 == 1,
+          "手动和自动都允许电池供电，不依赖离电条件")
+    var g = Governor(manual, initial: connected)
+    for i in 0...6 {
+        var s = i % 2 == 1 ? battery : connected
+        s.time = Double(i)
+        let a = g.update(s)
+        check(!a.stop && a.request == manual.manual, "手动设置跨插拔保持")
+    }
+    var acOnly = defaults
+    acOnly.automaticActuator = .system
+    var system = Governor(acOnly, initial: connected)
+    let paused = system.update(battery)
+    check(!paused.stop && paused.step == 1 && paused.request == .stock, "原厂接电模式离电时保留会话")
+    var plugged = connected
+    plugged.time = 2
+    check(!system.update(plugged).stop, "原厂接电模式重新接电后继续观察")
+    print("PASS  额定功率实时生效、手动跨供电保持、自动目标选择、预留待命与 AC 模式复用")
+}
+
 func supplyTests(_ defaults: Settings) {
     var c = defaults
     c[.batteryMachine] = Limit(enabled: true, value: 75)
@@ -982,8 +1156,8 @@ func supplyTests(_ defaults: Settings) {
     battery.source = "battery"
     battery.adapter = nil
     battery.batteryCurrent = -3000
-    check(c.machineBudget(ac) == 60 && c.machineBudget(battery) == 75, "离电目标替换通用值")
-    check(c.targets(for: battery) == [.temperature, .batteryMachine], "离电不使用预留")
+    check(ActivePolicy(c, ac).displayTarget == 60 && ActivePolicy(c, battery).displayTarget == 75, "离电目标替换通用值")
+    check(ActivePolicy(c, battery).targets == [.temperature, .batteryMachine], "离电不使用预留")
     check(Governor.canStart(battery, c, now: 1) == nil, "允许已选择离电的自动控制")
     var g = Governor(c, initial: ac)
     _ = g.update(ac)
@@ -995,12 +1169,24 @@ func supplyTests(_ defaults: Settings) {
     check(!g.update(ac).stop, "插电等待额定瓦数")
     ac.time = 4
     ac.adapter = 65
-    check(g.update(ac).state == .warming, "识别充电器后重建窗口")
+    let firstOnAC = g.update(ac)
+    check(firstOnAC.state == .high && firstOnAC.request != .stock, "充电器额定功率一旦可用即参加判断")
     ac.time = 5
-    check(g.update(ac).state == .high, "接电目标生效")
+    let after = g.update(ac)
+    check(!after.stop && after.request == firstOnAC.request && after.budget?.target == 40,
+          "接电目标生效，读回以前不重复降档")
     battery.time = 6
     battery.lowPower = true
-    check(g.update(battery).stop, "低电量优先")
+    let sleeping = g.update(battery)
+    check(sleeping.stop && sleeping.request == .stock && sleeping.recovery == .lowPower,
+          "低电量优先，保留待命原因")
+    let checkMode = Protection(c, battery)
+    check(checkMode.startProblem(now: 6, allowStandby: true) == nil
+        && checkMode.startProblem(now: 6) != nil, "可保留意图，禁止低电量下实际接管")
+    battery.batteryFault = true
+    check(Protection(c, battery).startProblem(now: 6, allowStandby: true) != nil,
+          "电池故障优先于低电量待命")
+    battery.batteryFault = false
     battery.lowPower = false
     c[.temperature].enabled = false
     c[.machine].enabled = false
@@ -1015,7 +1201,7 @@ func supplyTests(_ defaults: Settings) {
         check(g.update(battery).request != .stock, "离电调节")
         ac.time = battery.time + 1
         let standby = g.update(ac)
-        check(!standby.stop && standby.request == .stock && c.machineBudget(ac) == nil, "仅离电目标接电待命")
+        check(!standby.stop && standby.request == .stock && ActivePolicy(c, ac).displayTarget == nil, "仅离电目标接电待命")
         battery.time += 2
         let resumed = g.update(battery)
         check(!resumed.stop && resumed.request.gpu == .economy, "拔电自动恢复原离电目标")
@@ -1025,8 +1211,682 @@ func supplyTests(_ defaults: Settings) {
         battery.batteryFault = false
     }
     c.automaticActuator = .system
-    check(!c.supportsBattery && Governor.canStart(battery, c, now: battery.time) != nil, "整机模式不改电池策略")
+    check(!c.hasBatteryTarget && Governor.canStart(battery, c, now: battery.time) != nil, "整机模式不改电池策略")
     print("PASS  接电离电切换、离电覆盖、仅离电待命、低电量与电池保护")
+}
+
+func topologyWaitTests(_ defaults: Settings) {
+    var c = defaults
+    c.powerScope = .cpuGPU
+    c[.machine].value = 45
+    c[.window] = 1
+    c[.attack] = 0
+    func input(_ t: Double) -> Sample {
+        var s = fixture(t, w: 116)
+        s.cpu = 38
+        s.gpu = 35
+        s.p0.mhz = 4512
+        s.p1.mhz = 4512
+        s.clusterHold = 0
+        return s
+    }
+    var controller = Governor(c, initial: input(0))
+    _ = controller.update(input(0))
+    let initial = controller.update(input(1)).request
+    check(initial.p > 0 && initial.gpu != .stock, "需要两个域")
+    var gpuActive = input(2)
+    gpuActive.gpuTarget = initial.gpu.mW
+    gpuActive.gpu = Double(initial.gpu.mW) / 1000
+    var indicator = ControlStatus()
+    indicator.observe(gpuActive, domains: initial)
+    check(indicator.holding && !gpuActive.matches(initial), "只显示已核对的 GPU，CPU 仍未生效")
+    check(indicator.waitingCPU && indicator.label == "仅 GPU 生效 · CPU 预检中", "部分接管不能显示全部生效")
+    var confirmed = gpuActive
+    confirmed.clusterHold = 1
+    confirmed.p0Fixed = initial.p
+    confirmed.p1Fixed = initial.p
+    confirmed.eFixed = initial.e
+    indicator.observe(confirmed, domains: initial)
+    check(!indicator.waitingCPU && indicator.label == "调节生效", "CPU 实际读回才显示调节生效")
+    var busyCPU = controller
+    var retained = initial
+    for t in 2...6 {
+        gpuActive.time = Double(t)
+        let a = controller.update(gpuActive)
+        if a.request != initial { retained = a.request; break }
+    }
+    check(retained.gpu.mW < initial.gpu.mW, "未获得 CPU 在线事件时仍可收紧已确认的 GPU")
+    gpuActive.gpu = 1
+    gpuActive.cpu = 52
+    for t in 2...8 {
+        gpuActive.time = Double(t)
+        check(busyCPU.update(gpuActive).request == initial, "CPU 待命时不能把名义降频作为实际收益")
+    }
+}
+
+// 负载中途叠加 GPU 计算，短暂少一路温度不等于功率计也断开。
+// 固定相邻帧间隔，覆盖首次超标不足 1 秒、下帧仅温度缺样、再下一帧恢复。
+func powerDuringTemperatureGapTests(_ defaults: Settings) {
+    for scope in [PowerScope.cpuGPU, .machine] {
+        var config = defaults
+        config.powerScope = scope
+        config[.machine] = Limit(enabled: true, value: scope == .machine ? 50 : 40)
+        config[.temperature].enabled = false
+        config[.meterLagMS] = 0
+        config.automaticGPU = .economy
+        let held = DomainRequest(p: 0, e: 0, gpu: .economy)
+        func frame(_ time: Double, _ cpu: Double, _ gpu: Double, gap: Bool = false) -> Sample {
+            var s = acknowledged(fixture(time, w: cpu + gpu + 10, temp: 82), held)
+            s.cpu = cpu
+            s.gpu = gpu
+            s.cpuSensorTotal = 112
+            s.validCPU = 112
+            s.validGPU = gap ? 43 : 44
+            s.gpuKnownGap = gap
+            s.gpuVisiblePeak = 84
+            s.gpuMeanUpper = gap ? 80 : nil
+            s.gpuPeak = gap ? nil : 84
+            s.gpuMean = gap ? nil : 77
+            s.p0.mhz = 3756
+            s.p1.mhz = 3756
+            return s
+        }
+        var rising = Governor(config, initial: frame(0, 24, 14))
+        for t in 0...3 {
+            check(rising.update(frame(Double(t), 24, 14)).request == held, "目标内维持已核对的 GPU")
+        }
+        for s in [frame(4, 37, 13), frame(4.94, 38, 16)] {
+            let a = rising.update(s)
+            check(a.state == .high && a.request == held, "功率超标尚未持续一秒")
+        }
+        var interrupted = rising
+        var missingMeter = rising
+        let gap = frame(5.96, 38.7, 25.4, gap: true)
+        let pause = rising.update(gap)
+        check(pause.missing && !pause.stop && pause.request == held, "缺温度的这一帧不能发出降档")
+        let resumed = rising.update(frame(6.95, 39.1, 17.1))
+        check(!resumed.stop && resumed.state == .high && resumed.request != held,
+              "温度恢复时功率已持续超标，不重新计时")
+        check((pause.budget?.measured ?? 0) > 40, "保持时仍记录真实能量反馈")
+        let dip = interrupted.update(frame(5.96, 4, 1, gap: true))
+        check(dip.missing && dip.request == held && (dip.budget?.measured ?? 100) < 40,
+              "保持时的实际功率回落也必须可见")
+        let restart = interrupted.update(frame(6.95, 39, 30))
+        check(restart.state == .high && restart.request == held, "缺样期间功率回落，超标必须重新计时")
+        var invalid = gap
+        invalid.gpu = nil
+        check(missingMeter.update(invalid).stop, "温度缺样不能掩盖功率计失效")
+    }
+}
+
+
+func powerTransitionTests(_ defaults: Settings) {
+    // 重放持续 CPU 负载中图形任务结束前后的 PSTR、CPU、GPU 三组读数。
+    // 末帧 GPU 已空闲，整机电表仍在报告上一秒的功率。
+    let samples: [(Double, Double, Double)] = [
+        (111.0, 19.5, 23.4), (84.9, 20.1, 24.4), (86.5, 20.0, 21.7),
+        (77.4, 19.8, 23.1), (81.1, 19.9, 0)
+    ]
+    var history = RollingWindow()
+    for (i, values) in samples.enumerated() {
+        var s = fixture(Double(i), w: values.0, temp: 83.4)
+        s.cpu = values.1
+        s.gpu = values.2
+        history.add(s, maxGap: 3)
+    }
+    var whole = defaults
+    whole[.temperature].enabled = false
+    let end = history.last!
+    let falling = Regulation(history, end, whole, partial: false)
+    check(falling.ready && falling.power.measured! > falling.power.target! && end.processorWatts! < falling.power.target!,
+          "图形任务结束后，滚动平均仍超额且最新处理器功率已经回落")
+    check(!falling.lowering && !falling.cool, "避免沿用已结束任务的功耗继续降档，也不可提前升档")
+    let heat = Regulation(history, end, defaults, partial: false)
+    check(heat.lowering && heat.heat > 0, "功率回落不阻止独立温度降档")
+
+    var c = whole
+    c.powerScope = .cpuGPU
+    c[.machine].value = 40
+    func interval(_ t: Int, cpu: Double, gpu: Double) -> Sample {
+        var s = fixture(Double(t), w: cpu + gpu + 15)
+        s.cpu = cpu
+        s.gpu = gpu
+        s.p0.mhz = 4512
+        s.p1.mhz = 4512
+        s.validCPU = 112
+        s.validGPU = 44
+        s.cpuSensorTotal = 112
+        return s
+    }
+    var surge = RollingWindow()
+    for t in 0...3 { surge.add(interval(t, cpu: 20, gpu: t == 3 ? 24 : 0), maxGap: 3) }
+    let rising = Regulation(surge, surge.last!, c, partial: false)
+    check(rising.ready && !rising.lowering && !rising.cool, "突然升高的实测功率阻止放宽，单帧不追降")
+
+    // 首次预检耗时较长，完整新窗口和超标持续时间并行确认。
+    var controller = Governor(c, initial: interval(0, cpu: 43, gpu: 0))
+    var cap = DomainRequest.stock
+    for t in 0...7 {
+        let a = controller.update(interval(t, cpu: 43, gpu: 0))
+        check(!a.stop, "正常等待首次读回")
+        cap = a.request
+    }
+    check(cap.p > 0 && cap.p < 4512, "已发出 CPU 上限")
+    func observed(_ t: Int, gpu: Double = 24) -> Sample {
+        var s = acknowledged(interval(t, cpu: 37, gpu: gpu), cap)
+        s.p0.mhz = Double(cap.p)
+        s.p1.mhz = Double(cap.p)
+        return s
+    }
+    for t in 8...9 {
+        check(controller.update(observed(t)).request == cap, "等待新窗口时不提前换档")
+    }
+    var intermittent = controller
+    check(controller.update(observed(10)).request == cap, "持续超额也必须取得完整窗口")
+    let lowered = controller.update(observed(11))
+    check(!lowered.stop && lowered.request.p > 0 && lowered.request.p < cap.p,
+          "完整的新功率窗口已连续超额，避免重复等待")
+    _ = intermittent.update(observed(10, gpu: 0))
+    let first = intermittent.update(observed(11))
+    check(!first.stop && first.request == cap, "新窗口中途回落，应重新确认持续时间")
+    check(intermittent.update(observed(12)).request.p < cap.p, "再次持续超标后仍能正常降档")
+}
+
+
+func returningTemperatureTests(_ defaults: Settings) {
+    var c = defaults
+    c[.machine].enabled = false
+    func warm(_ i: Int, _ temperature: Double?) -> Sample {
+        var s = fixture(Double(i), w: 133, temp: temperature ?? 65)
+        s.cpu = 43
+        s.gpu = 34
+        s.p0.mhz = 4512
+        s.p1.mhz = 4512
+        s.validGPU = 44
+        s.cpuSensorTotal = 112
+        s.validCPU = temperature == nil ? 61 : 112
+        if temperature == nil {
+            s.cpuMean = nil
+            s.cpuPeak = nil
+            s.visiblePeak = 93
+            s.knownGap = true
+            s.referenceCPU = 83
+            s.trustedCount = 61
+            s.unavailableTp = 51
+        }
+        return s
+    }
+    var g = Governor(c, initial: warm(0, nil))
+    for i in 0...5 {
+        let a = g.update(warm(i, nil))
+        check(!a.stop && a.request == .stock, "参考温度即使很高也不代表完整均温")
+    }
+    var blip = g
+    check(blip.update(warm(6, 85)).request == .stock && blip.update(warm(7, 76)).request == .stock,
+          "刚恢复的一次热读数不绕过持续时间")
+    check(g.update(warm(6, 80.4)).request == .stock, "恢复首个完整读数开始确认趋势")
+    let request = g.update(warm(7, 82.8)).request
+    check(request == DomainRequest(p: 2352, e: 2352, gpu: GPUCap(mW: 19000)),
+          "持续升温时使用联合负载的低热量入口")
+    var trace = RollingWindow()
+    let falling = [85.0, 84, 83, 81.6, 80.6, 80.1]
+    for (i, temp) in falling.enumerated() { trace.add(warm(i, temp), maxGap: 3) }
+    let response = Regulation(trace, warm(5, 80.1), c, partial: false)
+    check(response.slope < 0 && !response.lowering && !response.cool, "已快速降温时既不追降也不立即回升")
+    var afterGPU = RollingWindow()
+    for i in 0...5 {
+        var frame = warm(i, i >= 4 ? 82 : 78)
+        if i == 3 {
+            frame.validGPU = 43
+            frame.gpuPeak = nil
+            frame.gpuMean = nil
+            frame.gpuVisiblePeak = 77
+            frame.gpuKnownGap = true
+        }
+        afterGPU.add(frame, maxGap: 3)
+    }
+    let recoveredHeat = Regulation(afterGPU, warm(5,82), c, partial:false)
+    check(recoveredHeat.ready && recoveredHeat.lowering && !recoveredHeat.cool,
+          "GPU 完整读数恢复后不必等缺样离开窗口才响应高温")
+    var limit = defaults
+    limit[.machine] = Limit(enabled: true, value: 40)
+    let sample = warm(0, nil)
+    var power = Governor(limit, initial: sample)
+    for t in 0...4 {
+        let y = power.update(warm(t, nil))
+        check(y.request.p == 0 && y.request.e == 0, "测温不足不启动 CPU")
+        if t == 4 { check(y.request.gpu.mW < 34000, "功率信号完整时允许单独降低 GPU") }
+    }
+    var matched = c
+    matched.automaticGPU = .economy
+    var holding = Governor(matched, initial: warm(0, 75))
+    _ = holding.update(warm(0,75))
+    var valid = warm(1, 75)
+    valid.gpuTarget = 20000
+    valid.clusterHold = 0
+    _ = holding.update(valid)
+    var brief = valid
+    brief.time = 2
+    brief.validGPU = 43
+    brief.gpuPeak = nil
+    brief.gpuMean = nil
+    brief.gpuVisiblePeak = 72
+    brief.gpuKnownGap = true
+    brief.gpuMeanUpper = 73
+    var continuing = holding
+    let current = continuing.update(brief)
+    check(current.missing && !current.stop && current.request.gpu == .economy, "已核对且有充分温度余量的单帧缺样原档等待")
+    valid.time = 3
+    check(!continuing.update(valid).stop, "正常刷新后不重启控制")
+    var localized = holding
+    var gradient = brief
+    gradient.gpuVisiblePeak = 96
+    gradient.gpuMeanUpper = (42.0 * 85 + 96 + 160) / 44
+    let preserved = localized.update(gradient)
+    check(!preserved.stop && preserved.missing && preserved.request.gpu == .economy,
+          "一个 96°C 可见热点不能代替剩余 42 个 85°C 的实际读数")
+    check(gradient.gpuMean == nil && gradient.temperature == nil && gradient.displayTemperature == nil,
+          "安全上界不能用来显示均温或进入反馈")
+    for invalid: Double? in [nil, 0, .nan, .infinity, defaults[.gpuMean].amount - Double(defaults[.handbackGap])] {
+        var risk = holding
+        gradient.gpuMeanUpper = invalid
+        check(risk.update(gradient).stop, "未取得均温上界或上界触及回差立即归还")
+    }
+    var tooHot = holding
+    brief.gpuVisiblePeak = 101
+    check(tooHot.update(brief).stop, "靠近保护值不能依靠缺项宽限继续")
+    brief.gpuVisiblePeak = 72
+    var notOurs = holding
+    brief.gpuTarget = 21000
+    let foreign = notOurs.update(brief)
+    check(foreign.stop && foreign.recovery == nil, "硬件读回冲突不得当作普通缺样自动接管")
+    brief.gpuTarget = 20000
+    _ = holding.update(brief)
+    brief.time = 3.1
+    let expired = holding.update(brief)
+    check(expired.stop && expired.request == .stock && expired.recovery == .coverage, "超时则归还，由会话统一决定是否重试")
+    var recovered = continuing
+    var high = valid
+    high.time = 4
+    high.cpuMean = 81
+    high.cpuPeak = 90
+    _ = recovered.update(high)
+    high.time = 5
+    high.validGPU = 43
+    high.gpuPeak = nil
+    high.gpuMean = nil
+    high.gpuKnownGap = true
+    high.gpuVisiblePeak = 77
+    high.gpuMeanUpper = 78
+    check(recovered.update(high).missing, "缺样帧保留原档")
+    high.time = 5.99999
+    high.validGPU = 44
+    high.gpuPeak = 79
+    high.gpuMean = 76
+    high.gpuKnownGap = false
+    high.cpuMean = 82
+    high.gpu = 20
+    let lower = recovered.update(high)
+    check(lower.request.p > 0 || lower.request.gpu.mW < 20000,
+          "一秒内持续升温，GPU 恢复时利用完整 CPU 趋势及时降档")
+    var lowerBound = RollingWindow()
+    for (i,temperature) in [78.0,78.3,78.7,79.1,79.5,79.9].enumerated() {
+        var f = warm(i,temperature)
+        if i == 4 {
+            f.gpuMean = nil
+            f.gpuPeak = nil
+            f.gpuVisiblePeak = 82
+            f.gpuKnownGap = true
+            f.validGPU = 43
+        }
+        lowerBound.add(f, maxGap: 3)
+    }
+    let predictive = Regulation(lowerBound, warm(5,79.9), c, partial:false)
+    check(predictive.slope > 0.3 && predictive.lowering && !predictive.cool, "单路停报不能破坏连续 CPU 升温证据")
+    var pause = Governor(c, initial: warm(0, 75))
+    var gap = warm(0, 75)
+    gap.gpuMean = nil
+    gap.gpuPeak = nil
+    gap.gpuKnownGap = true
+    gap.gpuVisiblePeak = 75
+    gap.validGPU = 43
+    gap.clusterHold = 0
+    check(pause.update(gap).awaitingCoverage, "已知 GPU 缺样先撤回请求")
+    for t in 1...5 {
+        var x = warm(t, 85)
+        x.clusterHold = 0
+        let action = pause.update(x)
+        check(action.awaitingCoverage && action.request == .stock, "缓存的 GPU 均温不能充当新快照")
+    }
+    var x = warm(6, 85)
+    x.clusterHold = 0
+    x.gpuMean = 60
+    _ = pause.update(x)
+    x.time = 7
+    check(!pause.update(x).awaitingCoverage, "原厂已归还且 GPU 读数刷新才重新调节")
+    gap.gpuVisiblePeak = 105
+    var hot = Governor(c, initial: gap)
+    check(hot.update(gap).stop, "部分 GPU 的可见热点仍触发硬保护")
+    gap.gpuVisiblePeak = 75
+    gap.gpuTarget = 20000
+    c[.retryLimit] = 0
+    var noRetry = Governor(c, initial: gap)
+    check(noRetry.update(gap).stop, "关闭重试时失去受控 GPU 测温立即停止")
+    // 14 线程 + Metal 冷启动实测的两种缺样时序。
+    var watts = defaults
+    watts[.temperature].enabled = false
+    watts.powerScope = .cpuGPU
+    watts[.machine].value = 40
+    func loaded(_ i: Int, gap: Bool = false) -> Sample {
+        var s = warm(i, 80)
+        s.clusterHold = 0
+        s.gpuMean = Double(66 + i)
+        if gap {
+            s.gpuKnownGap = true
+            s.validGPU = 43
+            s.gpuMean = nil
+            s.gpuPeak = nil
+            s.gpuVisiblePeak = 79
+            s.gpuMeanUpper = 80
+        }
+        return s
+    }
+    var starting = Governor(watts, initial: loaded(0))
+    for t in 0...2 { _ = starting.update(loaded(t)) }
+    check(starting.update(loaded(3, gap:true)).awaitingCoverage, "接管前缺样要等 GPU 刷新")
+    check(starting.update(loaded(4)).request == .stock, "第一份新快照不能单独批准写入")
+    let fresh = starting.update(loaded(5))
+    check(fresh.budget?.measured == 77 && fresh.request == .stock, "测温缺样不会抹掉有效的功率窗口")
+    let first = starting.update(loaded(6)).request
+    check(first.p > 0 && first.gpu != .stock, "读数恢复并满足持续时间后不多等一个功率窗口")
+    var firstGPU = loaded(7)
+    firstGPU.gpuTarget = first.gpu.mW
+    firstGPU.clusterHold = 1
+    check(starting.update(firstGPU).request == first, "GPU 已生效且 CPU 在预检")
+    var pending = loaded(8, gap:true)
+    pending.gpuTarget = first.gpu.mW
+    pending.clusterHold = 1
+    var wrong = starting
+    var mismatch = pending
+    mismatch.p0Fixed = 4512
+    check(wrong.update(mismatch).stop, "只读回一个 CPU 簇不能误当成未接管")
+    var hotPending = starting
+    var tooClose = pending
+    tooClose.gpuVisiblePeak = 102
+    check(hotPending.update(tooClose).stop, "预检也需要 GPU 热点余量")
+    let held = starting.update(pending)
+    check(!held.stop && held.missing && held.request == first && held.reason.contains("预检"),
+          "预检中出现单帧已知 GPU 缺样，保持已核对的 GPU，不提升任何上限")
+    let confirmed = starting.update(acknowledged(loaded(9), first))
+    check(!confirmed.stop && confirmed.request == first, "完整读数与 CPU 读回恢复后继续")
+    print("PASS  已知停报和实测连续高温分开判断，恢复后仍执行回差与确认")
+}
+
+func powerBudgetTests(_ defaults: Settings) {
+    var whole = defaults
+    whole[.machine].value = 50
+    whole[.temperature].enabled = false
+    var direct = whole
+    direct.powerScope = .cpuGPU
+    direct[.machine].value = 40
+    var sameNumbers = whole
+    sameNumbers.powerScope = .cpuGPU
+    check(!whole.sameControl(as: sameNumbers), "口径不同必须重新应用")
+    func reading(_ t: Int, chip: Double = 46, external: Double = 10) -> Sample {
+        var s = fixture(Double(t), w: chip + external)
+        s.package = chip + 5
+        s.gpu = min(12, chip / 2)
+        s.cpu = chip - (s.gpu ?? 0)
+        s.p0.mhz = 4512
+        s.p1.mhz = 4512
+        s.e.mhz = 2592
+        s.cpuDeltaMJ = t % 2 == 0 ? 44000 : 0
+        s.aneDeltaMJ = t % 2 == 0 ? 4000 : 0
+        s.dramDeltaMJ = t % 2 == 0 ? 6000 : 0
+        return s
+    }
+    var a = Governor(whole, initial: reading(0))
+    var b = Governor(direct, initial: reading(0))
+    for i in 0...4 {
+        let x = a.update(reading(i))
+        let y = b.update(reading(i, external: 77))
+        if i >= 3 {
+            check(x.budget?.target == 40 && y.budget?.target == 40, "整机扣除外部消耗一次，CPU + GPU 完全独立")
+            check(x.budget?.outside == 10 && y.budget?.outside == nil, "输入口径隔离")
+            check(x.budget?.measured == 46 && x.budget?.readOnly.dram == 3 && x.budget?.readOnly.ane == 2,
+                  "已包含的 ANE 和内存不二次扣账")
+        }
+        check(x.request == y.request && x.state == y.state && !x.stop && !y.stop, "相同 CPU + GPU 预算共用响应")
+        if i == 4 { check(x.request.p != 0 && x.request.p < 4512, "持续超标产生真实降档") }
+    }
+    var missing = reading(0)
+    missing.system = nil
+    check(Governor.canStart(missing, direct, now: 0) == nil, "纯 CPU + GPU 不依赖 PSTR")
+    check(Governor.canStart(missing, whole, now: 0) != nil, "整机不能在缺 PSTR 时套用原瓦数")
+    missing = reading(0)
+    missing.package = nil
+    for mode in [whole, direct] {
+        check(Governor.canStart(missing, mode, now: 0) == nil, "两种口径均不依赖封装功率")
+        for key in [\Sample.cpu, \Sample.gpu] {
+            for invalid: Double? in [nil, .nan, -1, .infinity] {
+                var s = reading(0)
+                s[keyPath: key] = invalid
+                check(Governor.canStart(s, mode, now: 0) != nil, "CPU 或 GPU 缺失时不拼接虚假功率")
+            }
+        }
+    }
+    direct[.adapterMargin] = Limit(enabled: true, value: 5)
+    check(ActivePolicy(direct, reading(0)).resolve(outside: 30) == 30, "65 W 充电器减预留再扣外部开销")
+    check(ActivePolicy(direct, reading(0)).resolve(outside: 10) == 40, "充电器有余量时更低的 CPU + GPU 上限生效")
+    check(ActivePolicy(whole, reading(0)).resolve(outside: 55) == 0, "其他负载已超标，预算不能为负数")
+    var battery = reading(0)
+    battery.source = "battery"
+    battery.adapter = nil
+    direct[.batteryMachine] = Limit(enabled: true, value: 28)
+    check(ActivePolicy(direct, battery).resolve(outside: nil) == 28 && direct.label(.batteryMachine) == "离电 CPU + GPU 功率",
+          "离电目标同步切换口径且不减充电器预留")
+    var h = RollingWindow()
+    for t in 0...14 {
+        let chip: Double = (4...8).contains(t) ? 60 : 12
+        var s = reading(t, chip: chip)
+        s.system = (5...9).contains(t) ? 70 : 22
+        h.add(s, maxGap: 3)
+        if t >= 3 { check(h.outsideWatts(lag: 1.5) == 10, "延迟的负载边缘不进入外部估计") }
+    }
+    var s = reading(15)
+    s.source = "battery"
+    h.add(s, maxGap: 3)
+    check(h.outsideWatts(lag: 1.5) == nil, "切换供电后无陈旧外部负载")
+    var varied = RollingWindow()
+    for i in 0...10 {
+        var x = reading(i, chip: 36, external: i < 6 ? 10 : 17)
+        x.cpu = 28
+        x.gpu = 8
+        x.package = i % 2 == 0 ? 81 : 9
+        varied.add(x, maxGap: 3)
+        let m = PowerBudget(varied, config: whole, sample: x)
+        let p = PowerBudget(varied, config: direct, sample: x)
+        if i >= 4 {
+            check(p.measured == 36 && p.target == 40, "CPU + GPU 直接目标不受其他负载或封装读数影响")
+            check(m.measured == 36 && m.target == (i < 7 ? 40 : 33), "整机目标实时扣减其他负载，忽略单帧尖峰")
+        }
+    }
+    // 真实采样间隔的微小抖动曾让三秒窗口包含四个等权值。
+    // 旧帧只覆盖约三微秒，应由最近两份完整读数决定中位数。
+    for offset in [-0.00001, 0, 0.00001] {
+        var edge = RollingWindow()
+        for (i, time) in [0.0, 1, 2, 3.000013958, 3.999992541, 4.999997208, 6.000010833 + offset].enumerated() {
+            var r = reading(i, chip: 33, external: i <= 4 ? 52 : 34)
+            r.time = time
+            edge.add(r, maxGap: 3)
+        }
+        check(abs((edge.outsideWatts(lag: 1.5) ?? 0) - 34) < 0.001,
+              "整机差额中位数依据实际覆盖时长，不受三秒边界抖动影响")
+        let forward = PowerBudget(edge, config: whole, sample: edge.last!)
+        check(abs((forward.target ?? 0) - 16) < 0.001 && abs(forward.recentBudgetDrop) < 0.001,
+              "上个档位的高差额退窗后，立即使用新预算")
+    }
+    var bursts = RollingWindow()
+    for (i,time) in [0.0, 1, 2, 3, 4, 4.1, 4.2, 4.3, 4.4].enumerated() {
+        var r = reading(i, chip: 25, external: i < 5 ? 19 : 44)
+        r.time = time
+        bursts.add(r, maxGap: 3)
+    }
+    check(abs((bursts.outsideWatts(lag: 1.5) ?? 0) - 19) < 0.001,
+          "短时间成批采样的尖峰不主导三秒窗口")
+    var ramp = RollingWindow()
+    var rising = reading(0)
+    for t in 0...10 {
+        let hot = t >= 5
+        rising = reading(t, chip: hot ? 80 : 5, external: hot ? 59 : 13)
+        rising.cpu = hot ? 42 : 4
+        rising.gpu = hot ? 38 : 1
+        ramp.add(rising, maxGap: 3)
+        if t == 7 {
+            var limit = whole
+            limit[.machine].value = 90
+            let first = Regulation(ramp, rising, limit, partial: false)
+            check(first.power.target == 31 && first.power.recentBudgetDrop == 46, "预算跟随其他负载实时下调")
+            let movement = first.candidate(config: limit, sample: rising, from: .stock, position: nil)
+            check((movement?.request.p ?? 0) >= 2616, "预算同时急降时避免过度压低首档")
+        }
+    }
+    var stable = whole
+    stable[.machine].value = 90
+    let settled = Regulation(ramp, rising, stable, partial: false)
+    check(settled.power.target == 31 && settled.power.recentBudgetDrop == 0, "差额稳定后恢复正常增益")
+    let reduction = settled.candidate(config: stable, sample: rising, from: .stock, position: nil)?.request
+    let expectedSaving = reduction.map { settled.savings(from: .stock, to: $0, sample: rising, pendingCPU: false) }
+    check((32.75...33.75).contains(expectedSaving ?? 0) && reduction?.p == 2868 && reduction?.gpu.mW == 26000,
+          "超额 49 W 时以 32.75 W 为本轮削减目标，选到首个足够的有效档位")
+
+    // 单线程加图形满载。模拟完整 GPU 读数及 CPU 低负载时的已知分组停报。
+    var machine60 = whole
+    machine60[.machine].value = 60
+    func gpuLoad(_ t: Int, _ watts: Double, _ total: Double, _ current: DomainRequest) -> Sample {
+        var s = reading(t, chip: 10 + watts)
+        s.gpu = watts
+        s.cpu = 10
+        s.system = total
+        s.cpuMean = nil
+        s.cpuPeak = nil
+        s.knownGap = true
+        s.referenceCPU = 78
+        s.visiblePeak = 94
+        s.validCPU = 67
+        s.cpuSensorTotal = 112
+        s.unavailableTp = 45
+        s.validGPU = 44
+        s.gpuMean = 83
+        s.gpuPeak = 91
+        return acknowledged(s, current)
+    }
+    var limited = Governor(machine60, initial: gpuLoad(0, 44, 106, .stock))
+    var target = DomainRequest.stock
+    for t in 0...4 { target = limited.update(gpuLoad(t, 44, 106, .stock)).request }
+    check(target.p == 0 && target.e == 0 && (16000...19000).contains(target.gpu.mW),
+          "整机 106 W 超出 60 W，CPU 待测时首步只收紧 GPU，留出次轮修正空间")
+    let level = Double(target.gpu.mW) / 1000
+    var highPower = limited
+    for t in 5...7 {
+        let old = limited.update(gpuLoad(t, t == 5 ? 37 : level, t <= 6 ? 106 : 57, target))
+        check(old.request == target && !old.stop, "新档完整窗口到来前，旧读数不能造成重复追降")
+        if t == 5 {
+            var thermal = limited
+            var danger = gpuLoad(6, level, 57, target)
+            danger.gpuPeak = machine60[.gpuPeak].amount
+            check(thermal.update(danger).stop, "读回后一秒仍在等待功率窗口，硬保护立即触发")
+        }
+        let persistent = highPower.update(gpuLoad(t, level, 76, target))
+        check(persistent.request == target && !persistent.stop, "超额持续时也等待窗口更新")
+    }
+    let settledGPU = limited.update(gpuLoad(8, level, 57, target))
+    check(settledGPU.request == target && (settledGPU.budget?.target ?? 0) > 10 + level,
+          "实测已回落，新的差额使当前档位满足目标")
+    let aligned = highPower.update(gpuLoad(8, level, 76, target))
+    check(aligned.budget?.alignmentDelayMS == 1000 && aligned.request == target, "额外等待整机计量对齐，避免追降")
+    let persistent = highPower.update(gpuLoad(9, level, 76, target))
+    check(persistent.request.gpu.mW < target.gpu.mW, "完整窗口后超额仍在则继续降档")
+    var directOnly = machine60
+    directOnly.powerScope = .cpuGPU
+    let testMeter = PowerBudget(ramp, config: directOnly, sample: rising)
+    check(testMeter.alignmentDelayMS == 0, "纯 CPU + GPU 目标不等待整机表")
+    // 14 线程联合负载。第二次超额突然放大时应及时降低有效档，但不按单拍峰值连跨到底。
+    let both = DomainRequest(p: 2352, e: 2532, gpu: GPUCap(mW: 22000))
+    func atPower(_ other: Double, _ hot: Bool = false) -> (Sample, Regulation) {
+        var h = RollingWindow()
+        for t in 0...5 {
+            var s = acknowledged(reading(t, chip: 40, external: other), both)
+            s.cpu = 17
+            s.gpu = 23
+            s.cpuMean = hot ? 87 : 75
+            s.p0.mhz = 2352
+            s.p1.mhz = 2352
+            s.e.mhz = 2532
+            h.add(s, maxGap: 3)
+        }
+        var config = machine60
+        config[.temperature].enabled = hot
+        return (h.last!,Regulation(h,h.last!,config,partial:false))
+    }
+    let (_,minor) = atPower(23)
+    let (busy,wave) = atPower(46)
+    let pos = JointLevels.all.firstIndex(of: both)!
+    let smoothed = wave.candidate(config: machine60, sample: busy, from: both, position: pos, previous: minor.power)!
+    let continued = wave.candidate(config: machine60, sample: busy, from: both, position: pos, previous: wave.power)!
+    let unfiltered = wave.candidate(config: machine60, sample: busy, from: both, position: pos)!
+    check(smoothed.index < pos && smoothed.index > continued.index && unfiltered.index == continued.index,
+          "3 W 到 26 W 的超额仍按时降档，下一拍持续超额才使用全幅")
+    let (_,shrinking) = atPower(25)
+    check(shrinking.candidate(config: machine60, sample: busy, from: both, position: pos, previous: wave.power)?.index ==
+          shrinking.candidate(config: machine60, sample: busy, from: both, position: pos)?.index,
+          "偏差已下降时不追赶历史峰值")
+    let (heating,thermalRise) = atPower(46, true)
+    let thermalStep = thermalRise.candidate(config: machine60, sample: heating, from: both, position: pos,
+                                            previous: minor.power)!
+    check(thermalStep.index <= smoothed.index && thermalRise.heat > 0, "独立温度降档不被功率平滑阻止")
+    // 10 线程 + Metal 实测。剩余约 3.3 W 时，若单升 GPU 的 95% 条件未满足，
+    // 下一候选会同时提高 P 核和 GPU。组合成本超过余量，不能按单个 1 W 步长判断。
+    let held = DomainRequest(p: 2088, e: 2112, gpu: GPUCap(mW: 16000))
+    func raiseDecision(_ cpu: Double, _ gpu: Double, target: Int) -> DomainRequest? {
+        var policy = machine60
+        policy.powerScope = .cpuGPU
+        policy[.machine].value = target
+        var window = RollingWindow()
+        for t in 0...3 {
+            var s = acknowledged(reading(t), held)
+            s.cpu = cpu
+            s.gpu = gpu
+            s.p0.mhz = 2088
+            s.p1.mhz = 2088
+            s.e.mhz = 2112
+            window.add(s, maxGap: 3)
+        }
+        let s = window.last!
+        let decision = Regulation(window, s, policy, partial: false)
+        check(decision.cool, "功率回差满足，独立检验下一档的增量")
+        return decision.candidate(config: policy, sample: s, from: held, position: JointLevels.all.firstIndex(of: held))?.request
+    }
+    check(raiseDecision(13.5, 15.15, target: 32) == nil, "余量不足，避免联合升档后反复超额")
+    check(raiseDecision(13.5, 15.15, target: 36)?.p == 2352, "功率回落后可以通过同一候选升档")
+    check(raiseDecision(13.5, 15.3, target: 32) == DomainRequest(p: 2088, e: 2112, gpu: GPUCap(mW: 17000)),
+          "GPU 达到回升条件后仍可单升 1 W")
+    let parameters = DomainChannel.parameters(whole).map(\.intValue)
+    check(parameters[2...3] == [99819759, 113625000], "实机保护精度传递")
+    for key in [Rule.cpuMean, .cpuPeak, .gpuMean, .gpuPeak] {
+        var over = reading(0)
+        let threshold = whole[key].amount
+        switch key {
+        case .cpuMean: over.cpuMean = threshold
+        case .cpuPeak: over.cpuPeak = threshold
+        case .gpuMean: over.gpuMean = threshold
+        default: over.gpuPeak = threshold
+        }
+        var safety = Governor(whole, initial: over)
+        let action = safety.update(over)
+        check(action.recovery == .temperature && action.stop && action.request == .stock, "四个小数保护值含等号")
+    }
+    print("PASS  整机和 CPU + GPU 统一控制、错时抑制、只读功耗、充电器、四项精确保护")
 }
 
 @main struct MenuBarTests {
@@ -1057,14 +1917,20 @@ func supplyTests(_ defaults: Settings) {
             return
         }
         let folder = URL(fileURLWithPath: args[2]).appendingPathComponent("preferences-tests")
+        topologyWaitTests(config)
+        returningTemperatureTests(config)
+        powerDuringTemperatureGapTests(config)
+        powerTransitionTests(config)
+        powerBudgetTests(config)
         effectiveStepTests(config)
         jointTests(config)
+        sourceSelectionTests(config)
         supplyTests(config)
         try domainTests(config)
         try settingsTests(config, folder)
         try modeSelectionTests(config, folder)
         policyTests(config)
-        indicatorTests()
+        indicatorTests(config)
         resultTests()
         standbyTests(config)
         partialTemperatureTests(config)

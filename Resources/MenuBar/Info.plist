@@ -9,7 +9,7 @@
 <key>CFBundleIdentifier</key><string>local.macpower.limiter</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-<key>CFBundleVersion</key><string>12</string>
+<key>CFBundleVersion</key><string>28</string>
 <key>CFBundleShortVersionString</key><string>0.9.0</string>
 <key>LSMinimumSystemVersion</key><string>27.0</string>
 <key>LSUIElement</key><true/>

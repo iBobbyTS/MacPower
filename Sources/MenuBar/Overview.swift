@@ -2,7 +2,12 @@ import SwiftUI
 
 extension Monitor {
     var controlHint: String? {
-        if running { return canApply && config.returnsToSystem ? "应用后将交还系统控制。" : nil }
+        if running {
+            if canApply && config.returnsToSystem { return "应用后将交还系统控制。" }
+            if let advice, advice.state == .floor || advice.state == .limited { return advice.reason }
+            if advice?.awaitingCoverage == true { return "等待 GPU 测温刷新。" }
+            return nil
+        }
         guard !config.returnsToSystem else { return nil }
         if let startProblem { return startProblem }
         if sample?.waitingForTemperature != true && sample?.canOnlyLower(config) == true { return "CPU 温度不完整，只允许降档" }
@@ -27,7 +32,7 @@ struct Overview: View {
             model.show(.readings)
         } label: {
             HStack(spacing: 0) {
-                metricView("整机功率", s?.system, "W")
+                metricView(c.powerScope.label, c.powerScope.watts(s), "W")
                 metricView("较高均温", s?.displayTemperature, "°C", approximate: s?.waitingForTemperature == true)
                 Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.tertiary)
@@ -46,8 +51,9 @@ struct Overview: View {
         } else {
             AutomaticControls(model: model).disabled(model.editingLocked)
             Text(
-                c.supportsBattery
-                    ? (s?.source == "battery" ? "离电功率替代整机功率和充电器预留。" : "接电时不计入离电整机功率。")
+                c.hasBatteryTarget
+                    ? (s.map { ActivePolicy(c, $0).usesBatteryTarget } == true
+                        ? "离电功率替代通用功率和充电器预留。" : "接电时不计入离电功率。")
                     : "所有勾选的同时生效。"
             ).font(Style.fine).foregroundStyle(.secondary)
         }
@@ -97,7 +103,7 @@ struct Readings: View {
     private var c: Settings { model.liveConfig }
     var body: some View {
         HStack(spacing: 20) {
-            graph(.machine, "整机功率")
+            graph(.machine, c.powerScope.label)
             graph(.temperature, "较高均温")
         }
         HStack {
@@ -107,7 +113,18 @@ struct Readings: View {
         }.font(Style.fine).foregroundStyle(.secondary)
         Divider()
         InfoRow("CPU / GPU 功率", "\(metric(s?.cpu)) / \(metric(s?.gpu)) W")
-        InfoRow("封装功率", metric(s?.package) + " W")
+        InfoRow("整机 / CPU + GPU", "\(metric(s?.system)) / \(metric(s?.processorWatts)) W")
+        if s != nil {
+            let budget = model.advice?.budget
+            if model.running, let goal = budget?.target {
+                InfoRow("CPU + GPU 预算", "\(metric(goal)) W")
+            }
+            if model.running, let outside = budget?.outside {
+                InfoRow("其他负载估算", "\(metric(outside)) W")
+            }
+            let meters = budget?.readOnly ?? ReadOnlyPower(model.history.rows)
+            InfoRow("ANE / 内存", "\(metric(meters.ane)) / \(metric(meters.dram)) W")
+        }
         InfoRow("CPU / GPU 均温", "\(metric(s?.cpuMean)) / \(metric(s?.gpuMean)) °C")
         InfoRow("CPU / GPU 热点", "\(metric(s?.cpuPeak)) / \(metric(s?.gpuPeak)) °C")
         InfoRow("风扇转速", "\(metric(s?.fan0, digits: 0)) / \(metric(s?.fan1, digits: 0)) RPM")
@@ -156,8 +173,9 @@ struct Readings: View {
     private func graph(_ rule: Rule, _ label: String) -> some View {
         let goal = s.flatMap { sample in
             rule == .machine
-                ? c.machineBudget(sample)
-                : (c.activeTargets.contains(rule) ? c.threshold(rule, sample: sample) : nil)
+                ? (c.powerScope == .cpuGPU && model.running
+                    ? model.advice?.budget?.target ?? ActivePolicy(c, sample).displayTarget : ActivePolicy(c, sample).displayTarget)
+                : (ActivePolicy(c, sample).targets.contains(rule) ? c[rule].amount : nil)
         }
         return VStack(alignment: .leading, spacing: 5) {
             Text(label).font(Style.fine).foregroundStyle(.secondary)

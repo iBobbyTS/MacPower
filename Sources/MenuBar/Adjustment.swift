@@ -55,6 +55,31 @@ struct ValueEditor: View {
     }
 }
 
+private struct TemperatureEditor: View {
+    @Binding var limit: Limit
+    let field: Field
+
+    var body: some View {
+        let binding = Binding(
+            get: { limit.amount },
+            set: { value in
+                guard value >= Double(field.range.lowerBound), value <= Double(field.range.upperBound) else { return }
+                limit.amount = (value * 1e6).rounded() / 1e6
+            })
+        HStack(spacing: 4) {
+            TextField(field.name, value: binding, format: .number.precision(.fractionLength(0...3)))
+                .textFieldStyle(.plain).multilineTextAlignment(.trailing).font(Style.number)
+                .frame(width: 60).padding(.horizontal, 4).padding(.vertical, 3)
+                .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 5))
+                .help("当前保护值 \(limit.amount) °C，允许 \(field.range.lowerBound)–\(field.range.upperBound) °C")
+            Text("°C").font(Style.fine).foregroundStyle(.secondary).frame(width: 29, alignment: .leading)
+            Stepper(field.name, value: binding,
+                    in: Double(field.range.lowerBound)...Double(field.range.upperBound), step: 1)
+                .labelsHidden().controlSize(.small)
+        }.fixedSize()
+    }
+}
+
 @MainActor
 struct Rules: View {
     @ObservedObject var model: Monitor
@@ -66,13 +91,21 @@ struct Rules: View {
                 get: { model.config[rule].enabled }, set: { model.config[rule].enabled = $0 })
             let number = Binding(
                 get: { model.config[rule].value }, set: { model.config[rule].value = $0 })
+            let label = model.config.label(rule)
+            let field = Field(label, rule.field.unit, rule.field.range)
             HStack(spacing: 8) {
                 Toggle(isOn: toggle) {
-                    Text(rule == .adapterMargin ? "自动识别充电器并预留" : rule.field.name)
+                    Text(rule == .adapterMargin ? "自动识别充电器并预留" : label)
                 }.toggleStyle(.checkbox)
                 Spacer(minLength: 3)
-                ValueEditor(
-                    value: number, field: rule.field,
+                if rule.precise {
+                    TemperatureEditor(
+                        limit: Binding(get: { model.config[rule] }, set: { model.config[rule] = $0 }),
+                        field: field
+                    ).disabled(!limit.enabled)
+                } else {
+                    ValueEditor(
+                    value: number, field: field,
                     validity: model.page == .home
                         ? { valid in
                             if !valid {
@@ -81,7 +114,8 @@ struct Rules: View {
                                 model.invalidTarget = nil
                             }
                         } : nil
-                ).disabled(!limit.enabled)
+                    ).disabled(!limit.enabled)
+                }
             }.disabled(rule == .batteryMachine && !model.canEditBatteryTarget)
         }
     }
@@ -187,8 +221,8 @@ struct GoalsPage: View {
             LevelSlider(name: "E 参考", choices: Steps.e, selection: $model.config.referenceE) { "\(String($0)) MHz" }
         }
         Divider()
-        Rules(model: model, keys: [.package])
         Button("使用 65 W 充电器预设") {
+            model.config.powerScope = .machine
             model.config[.machine] = Limit(enabled: true, value: 60)
             model.config[.adapterMargin] = Limit(enabled: true, value: 5)
         }.help("启用整机 60 W 和充电器预留 5 W")
@@ -225,6 +259,9 @@ struct ResponsePage: View {
         Timing(model: model, keys: [.tempGap, .wattGap, .activityGap, .gpuRaisePercent])
         Divider()
         Timing(model: model, keys: [.cpuDwell, .gpuDwell, .systemDwell])
+        Divider()
+        SectionTitle("功率与温度预测")
+        Timing(model: model, keys: [.meterLagMS, .powerMargin, .leadMS])
     }
 }
 
@@ -233,7 +270,7 @@ struct ProtectionPage: View {
     @ObservedObject var model: Monitor
     var body: some View {
         SectionTitle("触发即停止并归还")
-        Rules(model: model, keys: [.cpuPeak, .gpuPeak, .battery, .fanHot])
+        Rules(model: model, keys: Protection.temperatures + [.battery, .fanHot])
         Timing(model: model, keys: [.fanMin]).disabled(!model.config[.fanHot].enabled)
         Rules(model: model, keys: [.drain])
         Timing(model: model, keys: [.drainDelay]).disabled(!model.config[.drain].enabled)
@@ -243,7 +280,10 @@ struct ProtectionPage: View {
         Rules(model: model, keys: [.batterySpread])
         Timing(model: model, keys: [.maxGap, .missingGrace, .heartbeat])
         Divider()
-        Rules(model: model, keys: [.followMean, .followPeak])
+        SectionTitle("自动调整恢复")
+        Timing(model: model, keys: [.retryLimit])
+        Timing(model: model, keys: [.handbackGap, .recoveryDelay]).disabled(model.config[.retryLimit] == 0)
+        Divider()
         Rules(model: model, keys: [.partialCPU])
         if model.config[.partialCPU].enabled {
             Text("部分温度缺失时仍允许降档，可能漏掉热点。").captionText()

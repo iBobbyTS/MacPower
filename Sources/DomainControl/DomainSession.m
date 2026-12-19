@@ -53,8 +53,10 @@ static BOOL safe(View v, int gpu) {
   if (!clearState(v, gpu)) return NO;
   NSMutableDictionary *s = [NSMutableDictionary dictionary];
   MPReadSystemSnapshot(s);
-  BOOL supply = (v.ac && [s[@"source"] isEqual:@"AC"]) ||
-      (allowBattery && v.battery && [s[@"source"] isEqual:@"battery"]);
+  // The two snapshots can straddle a cable change. Validate each source
+  // independently. clearState already checks the first reading.
+  BOOL supply = [s[@"source"] isEqual:@"AC"] ||
+      (allowBattery && [s[@"source"] isEqual:@"battery"]);
   return supply && [s[@"batteryPresent"] isEqual:@YES] &&
          [s[@"lowBatteryWarning"] intValue] < 2 &&
          ![s[@"batteryFailure"] boolValue] && ![s[@"thermalWarning"] intValue] &&
@@ -95,12 +97,36 @@ static bool connected(void) {
   }
   return true;
 }
+// Only the worker uses this evidence. Never publish a synthetic trace event.
+// Discard the first delta spanning setHold. All later windows must be contiguous
+// and show running CPUs and active, non-DOWN residency on every cluster.
+static uint64_t verifiedSince, previousWindow;
+static bool heldSnapshot;
+static void resetSnapshot(void) {
+  previousWindow=verifiedSince=0;
+  heldSnapshot=false;
+}
+static void observeOnlineWindow(uint64_t now, bool complete) {
+  if (armed || online!=topologyUnknown) return;
+  if (!previousWindow || now<=previousWindow || now-previousWindow>=240000000 || !complete) {
+    verifiedSince=0;
+    heldSnapshot=false;
+  } else {
+    if (!verifiedSince) verifiedSince=now;
+    heldSnapshot=now-verifiedSince>=2000000000ULL;
+  }
+  previousWindow=now;
+}
+static bool confirmedOnline(void) {
+  unsigned mask=online;
+  return mask==7 || (mask==topologyUnknown && heldSnapshot);
+}
 static int gate(bool includeE) {
   if (restriction) return 16;
   if (quit || getppid()!=supervisor || stamp()>=deadline) return 23;
   if (!connected()) return clientClosed;
   if (invalid || finished || !armed || !shared->hold || holdStatus()!=1 ||
-      online!=7 || liveMask()!=16383 || llabs(sleepOffset()-sleepBase)>50000000) return 41;
+      !confirmedOnline() || liveMask()!=16383 || llabs(sleepOffset()-sleepBase)>50000000) return 41;
   if (stamp()-lastHealth>=240000000) return 42;
   for (int i=0;i<(includeE?3:2);i++)
     if (!fresh(selected[i],heldAt,ticks())) return 43;
@@ -145,7 +171,7 @@ static int apply(Targets *owned, Targets next) {
         if (!recordEvent(false,"skip stale domain=%d target=%d",i,target)) return 44;
         continue;
       }
-      if (holdStatus()!=1 || liveMask()!=16383 || invalid || restriction) return 41;
+      if (holdStatus()!=1 || liveMask()!=16383 || !confirmedOnline() || invalid || finished || restriction) return 41;
     }
     if (i<3 && target) unpublished[i]=false;
     shared->pair[i]=transaction(old,target);
@@ -166,6 +192,7 @@ static int apply(Targets *owned, Targets next) {
 }
 static bool releaseOwned(void) {
   armed=false;
+  resetSnapshot();
   for (int attempt=0;attempt<6;attempt++) {
     for (int i=0;i<4;i++) {
       uint64_t pair=shared->pair[i];
@@ -209,7 +236,8 @@ static bool releaseOwned(void) {
 }
 
 #ifndef MP_DOMAIN_MOCK
-static int meanLimit, peakLimit, batteryLimit, lidGuard;
+static double meanLimit, peakLimit;
+static int batteryLimit, lidGuard;
 static bool parseLimit(const char *text, int min, int max, int *result) {
   char *end=NULL;
   long v=strtol(text,&end,10);
@@ -218,6 +246,19 @@ static bool parseLimit(const char *text, int min, int max, int *result) {
   return true;
 }
 #endif
+static bool prepareTrace, observeReturns;
+static bool gpuReadyForCPU;
+// Preflight is distinct from a running CPU cap. A known, brief GPU gap may
+// preserve an existing GPU cap, but cannot authorize the first CPU write.
+static void observePreflightGPU(NSDictionary *gpu) {
+  gpuReadyForCPU=[gpu[@"gpuSensorCount"] isEqual:@44] && gpu[@"gpuMeanC"] && gpu[@"gpuPeakC"];
+}
+// Fail closed for the CPU probes, lid and enabled battery limit used here.
+// Power feedback and the optional low-fan rule belong to the application.
+static bool requiredSensors(NSDictionary *s, int lid, int battery) {
+  return (!lid || [s[@"lidClosed"] isEqual:@0]) && s[@"cpuVisiblePeakC"] &&
+     (!battery || (s[@"batteryMaxC"] && [s[@"batteryMaxC"] doubleValue]<battery));
+}
 static MPLocalTelemetry *meter;
 static unsigned clean;
 static double firstMean;
@@ -232,8 +273,7 @@ static void observeTemperature(bool full, bool active, double mean) {
   clean=full && active ? clean+1 : 0;
 }
 static uint64_t lastReport;
-// A complete residency delta is additional evidence only. It never replaces
-// the synchronous XNU hold, online mask, fresh selections or readback.
+// A residency delta alone never authorizes a write.
 static int health(Targets owned) {
   int rc=check(owned);
   if (rc) return rc;
@@ -241,20 +281,24 @@ static int health(Targets owned) {
 #ifndef MP_DOMAIN_MOCK
   uint64_t start=stamp();
   NSDictionary *s=[meter snapshot];
-  bool valid=(!lidGuard || [s[@"lidClosed"] isEqual:@0]) && s[@"batteryMaxC"] &&
-    (!batteryLimit || [s[@"batteryMaxC"] doubleValue]<batteryLimit) && s[@"cpuVisiblePeakC"] &&
-    (!peakLimit || [s[@"cpuVisiblePeakC"] doubleValue]<peakLimit) &&
-    (!meanLimit || [s[@"cpuMeanC"] doubleValue]<meanLimit) &&
-    s[@"fan0RPM"] && s[@"fan1RPM"] && s[@"cpuW"] && s[@"systemW"];
+  if (prepareTrace && !armed) observePreflightGPU([meter gpuTemperatures]);
+  bool valid=requiredSensors(s,lidGuard,batteryLimit);
   bool full=[s[@"validSensors"] intValue]==112 && s[@"cpuMeanC"] && s[@"cpuPeakC"];
-  bool active=true;
+  bool hot=(peakLimit && [s[@"cpuVisiblePeakC"] doubleValue]>=peakLimit) ||
+           (meanLimit && [s[@"cpuMeanC"] doubleValue]>=meanLimit);
+  bool active=true, residency=true;
   for (NSString *name in @[@"P0",@"P1",@"E"]) {
     NSDictionary *p=s[name];
     bool efficiency=[name isEqual:@"E"];
-    if (![p[@"downTicks"] isEqual:@0] || [p[@"maxMHz"] intValue]>(efficiency?2592:4512)) full=false;
+    if (![p[@"downTicks"] isEqual:@0] || [p[@"maxMHz"] intValue]>(efficiency?2592:4512)) residency=false;
     if (!efficiency && ![p[@"active"] doubleValue]) active=false;
   }
-  if (start-lastReport>=1000000000 || !valid || !full) {
+  full=full && residency;
+  if (!armed && online==topologyUnknown) {
+    observeOnlineWindow(start,full && active && [s[@"E"][@"active"] doubleValue]>0 &&
+                        holdStatus()==1 && liveMask()==16383);
+  }
+  if (start-lastReport>=1000000000 || !valid || hot || !full) {
     if (!recordEvent(false,"sensors full=%d valid=%d count=%d peak=%.1f mean=%.1f battery=%.1f rpm=%.0f,%.0f down=%lld,%lld,%lld",
       full,valid,[s[@"validSensors"] intValue],[s[@"cpuVisiblePeakC"] doubleValue],
       [s[@"cpuMeanC"] doubleValue],[s[@"batteryMaxC"] doubleValue],
@@ -262,7 +306,15 @@ static int health(Targets owned) {
       [s[@"P0"][@"downTicks"] longLongValue],[s[@"P1"][@"downTicks"] longLongValue],[s[@"E"][@"downTicks"] longLongValue])) return 44;
     lastReport=start;
   }
-  if (!valid || (armed && !full) || stamp()-start>=240000000) return 42;
+  if (!valid || stamp()-start>=240000000) return 42;
+  // Every path below still ends the worker and verifies restoration. Only a
+  // known, isolated sensor gap or temperature limit can allow a later session.
+  if (armed && !full) {
+    bool gap=residency && [s[@"cpuKnownGap"] boolValue] && s[@"cpuReferenceC"] &&
+      [s[@"validSensors"] intValue]+[s[@"cpuUnavailableTp"] intValue]==112;
+    return gap && !hot && !invalid && !restriction ? 47 : 42;
+  }
+  if (hot) return full && !invalid && !restriction ? 46 : 42;
   observeTemperature(full,active,[s[@"cpuMeanC"] doubleValue]);
   lastHealth=start;
 #else
@@ -271,9 +323,9 @@ static int health(Targets owned) {
 #endif
   return 0;
 }
-static int prepareCPU(Targets owned, bool includeE) {
-  if (invalid || finished) return 41;
-  if (restriction) return 16;
+// Passive tracing can start with the user's automatic session. It never enables
+// hold or writes requests. All active preflight checks still run after demand.
+static int startTrace(void) {
   if (!origin) {
 #ifndef MP_DOMAIN_MOCK
     if (beginTrace()) { origin=0; return 40; }
@@ -284,8 +336,19 @@ static int prepareCPU(Targets owned, bool includeE) {
 #endif
     if (!recordEvent(true,"trace started")) return 44;
   }
+  return 0;
+}
+static int prepareCPU(Targets owned, bool includeE) {
+  if (invalid || finished) return 41;
+  if (restriction) return 16;
+  int traceResult=startTrace();
+  if (traceResult) return traceResult;
   if (!shared->hold) {
-    if (ticks()-origin<108000000ULL) return 0;
+    // Under sustained load there may be no transition since trace start.
+    // Only an unknown mask may start the alternative, write-free preflight.
+    unsigned mask=online;
+    if (ticks()-origin<108000000ULL || (mask!=7 && mask!=topologyUnknown) ||
+        liveMask()!=16383) return 0;
     if (holdStatus()!=0 || !equal(current(),owned)) return 18;
     if (!recordEvent(true,"acquire_hold")) return 44;
     if (quit || getppid()!=supervisor || stamp()>=deadline || holdStatus()!=0) return 41;
@@ -294,6 +357,8 @@ static int prepareCPU(Targets owned, bool includeE) {
     int rc=setHold(1);
     if (rc) shared->hold=false;
     heldAt=ticks();
+    resetSnapshot();
+    gpuReadyForCPU=false;
     observeTemperature(false,false,0);
     lastHealth=0;
     if (!recordEvent(true,"acquired rc=%d hold=%d",rc,holdStatus())) return 44;
@@ -308,25 +373,85 @@ static int prepareCPU(Targets owned, bool includeE) {
         (unsigned)online,liveMask(),clean,refreshed,fresh(selected[0],heldAt,ticks()),fresh(selected[1],heldAt,ticks()));
       return 45;
     }
-    if (age<69600000ULL || clean<5 || !refreshed || online!=7 || liveMask()!=16383 ||
+    if (age<69600000ULL || clean<5 || !refreshed || (prepareTrace && !gpuReadyForCPU) ||
+        !confirmedOnline() || liveMask()!=16383 ||
         !fresh(selected[0],heldAt,ticks()) || !fresh(selected[1],heldAt,ticks()) ||
         (includeE && !fresh(selected[2],heldAt,ticks()))) return 0;
     armed=true;
-    if (!recordEvent(true,"armed mask=%u",(unsigned)online)) return 44;
+    if (!recordEvent(true,"armed mask=%u gpuComplete=%d proof=%s",(unsigned)online,gpuReadyForCPU,
+                     online==topologyUnknown?"held-residency":"event")) return 44;
   }
   return gate(includeE);
+}
+// Keep only the uninterrupted event subscription across a local thermal
+// handback. The last all-online transition may precede the entire workload.
+// Never synthesize an online mask from utilization or carry over a CPU cap.
+typedef struct {
+  Targets goal;
+  uint64_t returnedAt;
+} DomainCycle;
+
+static int observationHealth(void) {
+  if (restriction) return 16;
+  if (invalid || finished || !origin || armed || shared->hold || holdStatus()!=0) return 41;
+  return check(stock);
+}
+static int enterObservation(int fd,DomainCycle *cycle,Targets *owned,int cause) {
+  if (!observeReturns || !prepareTrace || (cause && cause!=46 && cause!=47)) return 24;
+  if (cycle->returnedAt) return observationHealth();
+  cycle->goal=stock;
+  if (!releaseOwned()) return 22;
+  *owned=stock;
+  lastHealth=0;
+  gpuReadyForCPU=false;
+  observeTemperature(false,false,0);
+  int rc=observationHealth();
+  if (rc) return rc;
+  uint64_t receipt[2]={stamp(),(uint64_t)cause};
+  if (!recordEvent(true,"observing returnNS=%llu cause=%d online=%u",receipt[0],cause,(unsigned)online)) return 44;
+  // A user may cancel while the hardware is being restored. As with EOF
+  // during poll, exit normally only after the stock checks above succeeded.
+  ssize_t sent=send(fd,receipt,sizeof receipt,MSG_DONTWAIT);
+  if (sent!=sizeof receipt) {
+    int error=sent<0 ? errno : 0;
+    bool closed=error==EPIPE || error==ECONNRESET || error==ENOTCONN;
+    if (!recordEvent(true,"receipt_unsent closed=%d bytes=%zd errno=%d",closed,sent,error)) return 44;
+    return closed ? clientClosed : 24;
+  }
+  cycle->returnedAt=receipt[0];
+  return 0;
+}
+static int receiveGoal(int fd,DomainCycle *cycle,Targets *owned,const uint64_t frame[4]) {
+  if (frame[3]) {
+    if (!allowed(frame[1],frame[2],frame[3])) return 24;
+    // Before the app has processed the receipt a regular frame may already
+    // be in flight. It cannot reopen the gate or survive until resumption.
+    if (!cycle->returnedAt)
+      cycle->goal=(Targets){(int)frame[1],(int)frame[1],(int)frame[2],(int)frame[3]};
+    return 0;
+  }
+  if (!observeReturns || !prepareTrace) return 24;
+  if (frame[1]==MPDomainPause && !frame[2]) return enterObservation(fd,cycle,owned,0);
+  if (frame[1]!=MPDomainResume || !cycle->returnedAt || frame[2]!=cycle->returnedAt ||
+      frame[0]<=cycle->returnedAt || !equal(*owned,stock)) return 24;
+  int rc=observationHealth();
+  if (rc) return rc;
+  if (!recordEvent(true,"resume returnNS=%llu online=%u",cycle->returnedAt,(unsigned)online)) return 44;
+  cycle->returnedAt=0;
+  cycle->goal=stock;
+  return 0;
 }
 static int loop(int fd,uint64_t timeout,Targets *owned) {
   uint64_t last=0, checked=0, report=0;
   deadline=stamp()+timeout;
   sleepBase=sleepOffset();
   channel=fd;
-  Targets goal=stock;
+  DomainCycle cycle={.goal=stock};
   while (!quit) {
     @autoreleasepool {
       shared->tick=stamp();
       struct pollfd p={.fd=fd,.events=POLLIN};
-      int ready=poll(&p,1,(goal.p0||goal.e)?20:100);
+      int ready=poll(&p,1,(cycle.goal.p0||cycle.goal.e)?20:100);
       if (ready<0 && errno==EINTR) continue;
       if (ready<0 || (p.revents&(POLLHUP|POLLERR|POLLNVAL))) break;
       uint64_t now=stamp();
@@ -335,16 +460,30 @@ static int loop(int fd,uint64_t timeout,Targets *owned) {
         uint64_t frame[4];
         ssize_t count=read(fd,frame,sizeof frame);
         if (!count) break;
-        if (count!=sizeof frame || !allowed(frame[1],frame[2],frame[3])) return 24;
+        if (count!=sizeof frame) return 24;
         if (frame[0]<=last || frame[0]>now || now-frame[0]>=timeout) return 23;
         last=frame[0];
         deadline=last+timeout;
-        goal=(Targets){(int)frame[1],(int)frame[1],(int)frame[2],(int)frame[3]};
+        int rc=receiveGoal(fd,&cycle,owned,frame);
+        if (rc==clientClosed) break;
+        if (rc) return rc;
       }
       if (!last) continue;
+      if (cycle.returnedAt) {
+        int rc=observationHealth();
+        if (rc) return rc;
+        continue;
+      }
+      const Targets goal=cycle.goal;
       if (ready || (shared->hold && !lastHealth) || now-checked>=90000000) {
         if (armed && now-lastHealth>=240000000) return 42;
         int rc=health(*owned);
+        if (observeReturns && (rc==46 || rc==47)) {
+          int release=enterObservation(fd,&cycle,owned,rc);
+          if (release==clientClosed) break;
+          if (release) return release;
+          continue;
+        }
         if (rc) return rc;
         checked=now;
       }
@@ -415,7 +554,10 @@ static int run(int fd,int seconds) {
   Targets owned=current();
   if (!safe(view(),baseline) || !equal(owned,stock) || holdStatus()!=0) return 11;
   shared->running=true;
-  int rc=loop(fd,seconds*1000000000ULL,&owned);
+  // Subscribe as soon as the authenticated client connects. The first
+  // heartbeat may otherwise come after the workload has already started.
+  int rc=prepareTrace ? startTrace() : 0;
+  if (!rc) rc=loop(fd,seconds*1000000000ULL,&owned);
   recordEvent(false,"stop reason=%d invalid=%d restriction=%d online=%u hold=%d",rc,
         (int)invalid,(int)restriction,(unsigned)online,holdStatus());
   if (shared->touched || shared->hold) releaseOwned();
@@ -426,11 +568,20 @@ static int run(int fd,int seconds) {
   }
   return rc;
 }
+static bool temperatureLimit(const char *text,int max,double *result) {
+  int value;
+  if (!parseLimit(text,40,max*1000000,&value)) return false;
+  if (value>max && value<40000000) return false;
+  *result=value>max ? value/1e6 : value;
+  return true;
+}
 int main(int argc,char **argv) {
-  if (argc!=11 || geteuid()!=0 || (strcmp(argv[5],"0") && strcmp(argv[5],"1"))) return 64;
-  if (!parseLimit(argv[7],40,115,&meanLimit) || !parseLimit(argv[8],40,125,&peakLimit) ||
+  if (argc!=11 || geteuid()!=0 || strlen(argv[5])!=1 || !strchr("01237",*argv[5])) return 64;
+  if (!temperatureLimit(argv[7],115,&meanLimit) || !temperatureLimit(argv[8],125,&peakLimit) ||
       !parseLimit(argv[9],20,65,&batteryLimit) || !parseLimit(argv[10],1,1,&lidGuard)) return 64;
-  allowBattery=!strcmp(argv[5],"1");
+  allowBattery=(*argv[5]-'0')&1;
+  prepareTrace=((*argv[5]-'0')&2)!=0;
+  observeReturns=((*argv[5]-'0')&MPDomainObserveReturns)!=0;
   char *end=NULL;
   long pid=strtol(argv[2],&end,10);
   if (*end || pid<2 || pid>INT_MAX) return 64;
@@ -445,7 +596,7 @@ int main(int argc,char **argv) {
   if (getsockopt(fd,SOL_LOCAL,LOCAL_PEERPID,&peer,&size) || pid!=peer ||
       getpeereid(fd,&client,&group) || uid!=client) return 31;
   if (!freopen("/dev/null","w",stdout)) return 67;
-  if (!openAudit(argv[6],client) || !recordEvent(true,"start uid=%u mean=%d peak=%d battery=%d lid=%d",
+  if (!openAudit(argv[6],client) || !recordEvent(true,"start uid=%u mean=%.6f peak=%.6f battery=%d lid=%d",
        client,meanLimit,peakLimit,batteryLimit,lidGuard)) return 44;
   shared=mmap(NULL,sizeof *shared,PROT_READ|PROT_WRITE,MAP_ANON|MAP_SHARED,-1,0);
   if (shared==MAP_FAILED) return 67;

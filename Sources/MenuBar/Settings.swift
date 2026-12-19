@@ -10,11 +10,18 @@ enum Actuator: String, Codable, CaseIterable {
     var title: String { self == .domains ? "三域联调" : self == .gpu ? "仅 GPU" : "原厂整机模式" }
 }
 
+enum PowerScope: String, Codable, CaseIterable {
+    case machine, cpuGPU
+    var title: String { self == .machine ? "整机" : "CPU + GPU" }
+    var label: String { self == .machine ? "整机功率" : "CPU + GPU 功率" }
+    func watts(_ sample: Sample?) -> Double? { self == .machine ? sample?.system : sample?.processorWatts }
+}
+
 enum MenuMetric: String, Codable, CaseIterable {
     case watts, temperature, both, icon
     var name: String {
         switch self {
-        case .watts: return "整机功率"
+        case .watts: return "功率"
         case .temperature: return "较高均温"
         case .both: return "功率与温度"
         case .icon: return "仅图标"
@@ -70,7 +77,18 @@ enum Steps {
 
 struct Limit: Codable, Equatable {
     var enabled: Bool
-    var value: Int
+    // 仅温度保护保留小数。其他选项在 validated() 中要求整数。
+    var amount: Double
+    enum CodingKeys: String, CodingKey { case enabled, amount = "value" }
+    var value: Int {
+        get { Int(exactly: amount.rounded(.towardZero)) ?? Int.min }
+        set { amount = Double(newValue) }
+    }
+    init(enabled: Bool, value: Int) {
+        self.enabled = enabled
+        amount = Double(value)
+    }
+    var display: String { amount == Double(value) ? String(value) : amount.formatted(.number.precision(.fractionLength(0...3))) }
 }
 
 struct Field {
@@ -85,22 +103,20 @@ struct Field {
 }
 
 enum Rule: String, CaseIterable {
-    case temperature, machine, batteryMachine, package, adapterMargin, pAbove, eAbove
-    case followMean, followPeak
-    case cpuPeak, gpuPeak, battery, batterySpread, drain, fanHot, partialCPU
+    case temperature, machine, batteryMachine, adapterMargin, pAbove, eAbove
+    case cpuMean, cpuPeak, gpuMean, gpuPeak, battery, batterySpread, drain, fanHot, partialCPU
 
     var field: Field {
         switch self {
         case .temperature: return Field("较高均温", "°C", 35...115)
         case .machine: return Field("整机功率", "W", 5...250)
         case .batteryMachine: return Field("离电整机功率", "W", 5...250)
-        case .package: return Field("封装功率", "W", 5...180)
         case .adapterMargin: return Field("适配器预留", "W", 0...100)
         case .pAbove: return Field("P 核超档占比", "%", 1...100)
         case .eAbove: return Field("E 核超档占比", "%", 1...100)
-        case .followMean: return Field("跟随时 CPU 均温", "°C", 40...115)
-        case .followPeak: return Field("跟随时 CPU 热点", "°C", 40...125)
+        case .cpuMean: return Field("CPU 均温", "°C", 40...115)
         case .cpuPeak: return Field("CPU 热点", "°C", 40...125)
+        case .gpuMean: return Field("GPU 均温", "°C", 40...115)
         case .gpuPeak: return Field("GPU 热点", "°C", 40...125)
         case .battery: return Field("电池最高温度", "°C", 20...65)
         case .batterySpread: return Field("电池通道温差", "°C", 1...15)
@@ -111,11 +127,22 @@ enum Rule: String, CaseIterable {
     }
 }
 
+extension Rule {
+    var precise: Bool { Protection.temperatures.contains(self) }
+}
+
 enum Tuning: String, CaseIterable {
     case window, attack, release, tempGap, wattGap, activityGap, gpuDwell, systemDwell
     case gpuRaisePercent, cpuDwell, maxGap, missingGrace, fanMin, drainDelay, heartbeat
+    case handbackGap, recoveryDelay, retryLimit, meterLagMS, powerMargin, leadMS
     var field: Field {
         switch self {
+        case .handbackGap: return Field("重试前低于保护值", "°C", 2...25)
+        case .recoveryDelay: return Field("恢复观察", "秒", 3...180)
+        case .retryLimit: return Field("自动重试上限", "次", 0...5)
+        case .meterLagMS: return Field("整机读数延迟", "ms", 0...3000)
+        case .powerMargin: return Field("功率余量", "W", 0...8)
+        case .leadMS: return Field("温度预测提前", "ms", 0...4000)
         case .window: return Field("滚动平均", "秒", 1...60)
         case .attack: return Field("超标持续", "秒", 0...30)
         case .release: return Field("回落持续", "秒", 2...300)
@@ -161,6 +188,7 @@ struct Settings: Codable, Equatable {
     var eMHz: Int
     var gpu: GPUCap
     var menu: MenuMetric
+    var powerScope: PowerScope
     var lidGuard: Bool
     private var limits: [String: Limit]
     private var tuning: [String: Int]
@@ -175,6 +203,13 @@ struct Settings: Codable, Equatable {
         set { tuning[key.rawValue] = newValue }
     }
 
+    func label(_ rule: Rule) -> String {
+        switch rule {
+        case .machine: return powerScope.label
+        case .batteryMachine: return powerScope == .machine ? "离电整机功率" : "离电 CPU + GPU 功率"
+        default: return rule.field.name
+        }
+    }
     var p: Int { link ? Steps.nearest(Steps.manualP, level) : pMHz }
     var e: Int { link ? Steps.nearest(Steps.manualE, level) : eMHz }
     var manualGPU: GPUCap { link ? Steps.nearest(GPUCap.allCases, level) : gpu }
@@ -193,30 +228,16 @@ struct Settings: Codable, Equatable {
         if actuator == .system { return step == 0 ? "低电量" : "原模式" }
         return GPUCap.allCases[step].name
     }
+    var automaticReentry: Bool {
+        mode == .automatic && actuator == .domains && self[.retryLimit] > 0
+    }
     var activeTargets: [Rule] {
         guard mode == .automatic else { return [] }
-        var keys: [Rule] = [.temperature, .machine, .package, .adapterMargin]
+        var keys: [Rule] = [.temperature, .machine, .adapterMargin]
         if actuator == .system { keys += [.pAbove, .eAbove] } else { keys.append(.batteryMachine) }
         return keys.filter { self[$0].enabled }
     }
-    // 持久化选择与参与本次反馈的目标分开。离电专项值替代通用整机目标。
-    var supportsBattery: Bool { activeTargets.contains(.batteryMachine) }
-    func targets(for sample: Sample) -> [Rule] {
-        activeTargets.filter { key in
-            switch key {
-            case .adapterMargin: return sample.source == "AC"
-            case .batteryMachine: return sample.source == "battery"
-            case .machine: return sample.source == "AC" || (sample.source == "battery" && !supportsBattery)
-            default: return true
-            }
-        }
-    }
-    func permitsTransition(from old: Sample, to next: Sample) -> Bool {
-        guard supportsBattery, ["AC", "battery"].contains(old.source ?? ""),
-            ["AC", "battery"].contains(next.source ?? "")
-        else { return false }
-        return old.source != next.source || next.source == "battery" || old.adapter == nil
-    }
+    var hasBatteryTarget: Bool { activeTargets.contains(.batteryMachine) }
 
     var returnsToSystem: Bool {
         mode == .manual ? manual == .stock : activeTargets.isEmpty
@@ -226,7 +247,9 @@ struct Settings: Codable, Equatable {
     func sameControl(as other: Settings) -> Bool {
         guard mode == other.mode else { return false }
         if mode == .manual { return manual == other.manual }
-        return actuator == other.actuator && (actuator == .system || automaticGPU == other.automaticGPU)
+        return (!(activeTargets.contains(.machine) || activeTargets.contains(.batteryMachine))
+            || powerScope == other.powerScope)
+            && actuator == other.actuator && (actuator == .system || automaticGPU == other.automaticGPU)
             && activeTargets == other.activeTargets && activeTargets.allSatisfy { self[$0] == other[$0] }
             && (!activeTargets.contains(.pAbove) || referenceP == other.referenceP)
             && (!activeTargets.contains(.eAbove) || referenceE == other.referenceE)
@@ -245,7 +268,7 @@ struct Settings: Codable, Equatable {
                 case .adapterMargin: return "充电器预留 " + value
                 case .pAbove: return "P 核超过 \(referenceP) MHz 达 " + value
                 case .eAbove: return "E 核超过 \(referenceE) MHz 达 " + value
-                default: return key.field.name + " " + value
+                default: return label(key) + " " + value
                 }
             }
         }
@@ -253,7 +276,7 @@ struct Settings: Codable, Equatable {
     }
 
     func validated() throws -> Self {
-        guard version == 7, (0...100).contains(level), Steps.manualP.contains(pMHz), Steps.manualE.contains(eMHz),
+        guard version == 9, (0...100).contains(level), Steps.manualP.contains(pMHz), Steps.manualE.contains(eMHz),
             Steps.p.contains(referenceP), Steps.e.contains(referenceE),
             GPUCap.allCases.contains(gpu), GPUCap.allCases.contains(automaticGPU)
         else {
@@ -264,8 +287,12 @@ struct Settings: Codable, Equatable {
         else {
             throw SettingsError.invalid("门禁或时间参数不完整")
         }
-        for key in Rule.allCases where !key.field.range.contains(self[key].value) {
-            throw SettingsError.invalid(key.field.name)
+        for key in Rule.allCases {
+            let n = self[key].amount
+            let range = key.field.range
+            guard n >= Double(range.lowerBound), n <= Double(range.upperBound),
+                  key.precise ? abs(n * 1e6 - (n * 1e6).rounded()) < 1e-6 : Double(self[key].value) == n
+            else { throw SettingsError.invalid(label(key)) }
         }
         for key in Tuning.allCases where !key.field.range.contains(self[key]) {
             throw SettingsError.invalid(key.field.name)
@@ -285,8 +312,8 @@ struct Settings: Codable, Equatable {
             else { throw SettingsError.invalid("旧配置") }
             let automatic =
                 old == Actuator.system.rawValue
-                || [Rule.machine, .temperature, .package, .adapterMargin].contains {
-                    limits[$0.rawValue]?["enabled"] as? Bool == true
+                || ["machine", "temperature", "package", "adapterMargin"].contains {
+                    limits[$0]?["enabled"] as? Bool == true
                 }
             previous["version"] = 2
             previous["mode"] = (automatic ? ControlMode.automatic : .manual).rawValue
@@ -361,6 +388,76 @@ struct Settings: Codable, Equatable {
             limits["followPeak"] = ["enabled": true, "value": 95]
             old["limits"] = limits
             old["version"] = 7
+            data = try JSONSerialization.data(withJSONObject: old)
+        }
+        if var old = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+            old["version"] as? Int == 7, old["powerScope"] == nil,
+            var timing = old["tuning"] as? [String: Any],
+            var limits = old["limits"] as? [String: [String: Any]], limits["gpuMean"] == nil
+        {
+            // 旧瓦数属于整机。仅升级旧的默认校准值，保留用户自定阈值和开关。
+            for (name, before, after) in [
+                ("followMean", 85, 99.819759), ("followPeak", 95, 113.625),
+                ("cpuPeak", 105, 113.625), ("gpuPeak", 100, 104.237671)
+            ] where limits[name]?["value"] as? Int == before { limits[name]?["value"] = after }
+            limits["gpuMean"] = ["enabled": true, "value": 97.564806]
+            for (name, before, after) in [
+                ("window", 5, 3), ("attack", 2, 1), ("release", 20, 5),
+                ("tempGap", 3, 2), ("wattGap", 5, 3), ("gpuDwell", 5, 3)
+            ] where timing[name] as? Int == before { timing[name] = after }
+            for (key, value) in ["handbackGap": 5, "recoveryDelay": 8, "retryLimit": 2,
+                                  "meterLagMS": 1500, "powerMargin": 1, "leadMS": 2100] {
+                guard timing[key] == nil else { throw SettingsError.invalid(key) }
+                timing[key] = value
+            }
+            // 原先的整机瓦数不改变含义。旧版单独开启封装上限时迁移到可控功率。
+            // 两个旧约束冲突时保留较低的整机上限，避免无提示放宽旧设置。
+            var scope = PowerScope.machine
+            if let package = limits.removeValue(forKey: "package") {
+                guard Set(package.keys) == ["enabled", "value"], let enabled = package["enabled"] as? Bool,
+                      let watts = package["value"] as? Int, (5...180).contains(watts) else {
+                    throw SettingsError.invalid("旧版封装目标")
+                }
+                if enabled {
+                    if limits["machine"]?["enabled"] as? Bool != true
+                       && limits["batteryMachine"]?["enabled"] as? Bool != true {
+                        scope = .cpuGPU
+                        limits["machine"] = package
+                    } else {
+                        for name in ["machine", "batteryMachine"] {
+                            guard let oldValue = limits[name]?["value"] as? Int else { continue }
+                            if limits[name]?["enabled"] as? Bool == true {
+                                limits[name]?["value"] = min(oldValue, watts)
+                            } else if name == "machine" { limits[name] = package }
+                        }
+                    }
+                }
+            }
+            old["tuning"] = timing
+            old["limits"] = limits
+            old["version"] = 8
+            old["powerScope"] = scope.rawValue
+            data = try JSONSerialization.data(withJSONObject: old)
+        }
+        if var old = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           old["version"] as? Int == 8, var limits = old["limits"] as? [String: Any] {
+            guard limits["cpuMean"] == nil, let mean = limits.removeValue(forKey: "followMean"),
+                  let following = limits.removeValue(forKey: "followPeak"),
+                  let general = limits["cpuPeak"] else { throw SettingsError.invalid("旧版 CPU 温度保护") }
+            // 两个旧热点门槛合并成一个。仅在已开启项之间取更保守的值，不复活已关闭的项。
+            let peaks = try [general, following].map { raw -> Limit in
+                guard let dict = raw as? [String: Any], Set(dict.keys) == ["enabled", "value"] else {
+                    throw SettingsError.invalid("旧版热点保护")
+                }
+                let limit = try JSONDecoder().decode(Limit.self, from: JSONSerialization.data(withJSONObject: dict))
+                guard (40...125).contains(limit.amount) else { throw SettingsError.invalid("旧版热点保护") }
+                return limit
+            }
+            let merged = peaks.filter(\.enabled).min { $0.amount < $1.amount } ?? peaks[0]
+            limits["cpuPeak"] = ["enabled": merged.enabled, "value": merged.amount]
+            limits["cpuMean"] = mean
+            old["limits"] = limits
+            old["version"] = 9
             data = try JSONSerialization.data(withJSONObject: old)
         }
         let values = try JSONDecoder().decode(Self.self, from: data).validated()

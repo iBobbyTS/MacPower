@@ -70,7 +70,8 @@ static NSString *kind(NSDictionary *c) {
       @"CPU Energy" : @"cpuDeltaMJ",
       @"GPU Energy" : @"gpuEnergyW",
       @"GPU" : @"gpuDeltaMJ",
-      @"DRAM" : @"dramDeltaMJ"
+      @"DRAM" : @"dramDeltaMJ",
+      @"ANE" : @"aneDeltaMJ"
     })[n];
   if ([g isEqual:@"GPU Stats"])
     return (@{
@@ -163,7 +164,7 @@ static NSMutableDictionary *selectChannels(void) {
       [chosen addObject:c];
     }
   }
-  if (chosen.count != 13)
+  if (chosen.count != ([seen containsObject:@"aneDeltaMJ"] ? 14u : 13u))
     return nil;
   return [@{@"IOReportChannels" : chosen} mutableCopy];
 }
@@ -179,7 +180,7 @@ static NSDictionary *measure(NSDictionary *sample, uint64_t dt, NSArray *mhz) {
     CFDictionaryRef z = (__bridge CFDictionaryRef)c;
     NSString *unit = (__bridge NSString *)IOReportChannelGetUnitLabel(z);
     NSArray *header = c[@"LegendChannel"];
-    if (![header[1] isKindOfClass:NSNumber.class])
+    if (![header isKindOfClass:NSArray.class] || header.count < 2 || ![header[1] isKindOfClass:NSNumber.class])
       return nil;
     int fmt = [header[1] intValue] & 255;
     if ([key hasSuffix:@"W"] || [key hasSuffix:@"DeltaMJ"]) {
@@ -215,14 +216,13 @@ static NSDictionary *measure(NSDictionary *sample, uint64_t dt, NSArray *mhz) {
         if (t)
           ticks[label] = @(t);
       }
-      if (!ticks.count)
-        return nil;
+      // 零增量直方图不代表其他能量或测温通道失效。空表没有可推断的活跃率。
       s[key] = ticks;
     }
   }
-  if (s.count != 13)
+  if (s.count != (s[@"aneDeltaMJ"] ? 14u : 13u))
     return nil;
-  NSDictionary *gpu = activeGPU(mhz, s[@"gpuTicks"]);
+  NSDictionary *gpu = [s[@"gpuTicks"] count] ? activeGPU(mhz, s[@"gpuTicks"]) : @{};
   if (!gpu)
     return nil;
   [s addEntriesFromDictionary:gpu];

@@ -66,10 +66,10 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             nc.addObserver(self, selector: #selector(resume(_:)), name: name, object: nil)
         }
         NotificationCenter.default.addObserver(
-            self, selector: #selector(thermal(_:)),
+            self, selector: #selector(systemChanged(_:)),
             name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         NotificationCenter.default.addObserver(
-            self, selector: #selector(powerMode(_:)),
+            self, selector: #selector(systemChanged(_:)),
             name: .NSProcessInfoPowerStateDidChange, object: nil)
     }
 
@@ -78,21 +78,21 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.performClose(nil)
     }
     @objc private func resume(_ notice: Notification) { model.resume() }
-    @objc private func thermal(_ notice: Notification) {
-        if model.running && ProcessInfo.processInfo.thermalState != .nominal {
-            model.systemYield("系统热压力升高")
-        }
-    }
-    @objc private func powerMode(_ notice: Notification) {
-        if model.running && model.liveConfig.actuator != .system && ProcessInfo.processInfo.isLowPowerModeEnabled {
-            model.systemYield("系统已切至低电量")
+    @objc private func systemChanged(_ notice: Notification) {
+        guard model.running else { return }
+        let state = ProcessInfo.processInfo
+        if let event = Protection.systemLimit(
+            thermal: state.thermalState.rawValue, warning: false,
+            lowPower: state.isLowPowerModeEnabled, allowLowPower: model.liveConfig.actuator == .system) {
+            model.platformEvent(event)
         }
     }
 
     private func updateStatus() {
         guard let button = item.button else { return }
         let s = model.stale ? nil : model.sample
-        let watts = metric(s?.system, digits: 0) + "W"
+        let scope = model.liveConfig.powerScope
+        let watts = metric(scope.watts(s), digits: 0) + "W"
         let temp = (s?.waitingForTemperature == true ? "≈" : "") + metric(s?.displayTemperature, digits: 0) + "°"
         let tone = model.status.indicator
         let warning =
@@ -108,8 +108,8 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.image = tone.statusImage(text, warning: warning)
         let note =
             model.status.systemReason ?? model.configIssue ?? model.issue ?? model.advice?.reason ?? ""
-        button.toolTip = "MacPower · \(tone.rawValue)\n整机 \(watts)　较高均温 \(temp)C\n" + note
-        button.setAccessibilityValue(tone.rawValue + " " + text)
+        button.toolTip = "MacPower · \(model.status.label)\n\(scope.title) \(watts)　较高均温 \(temp)C\n" + note
+        button.setAccessibilityValue(model.status.label + " " + text)
     }
 
     @objc private func toggle(_ sender: Any?) {

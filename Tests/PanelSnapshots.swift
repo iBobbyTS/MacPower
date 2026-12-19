@@ -57,7 +57,7 @@ struct PanelSnapshots {
                 let a = governor.update(s)
                 precondition(!a.stop)
                 if i == 7 && goal == 82 {
-                    precondition(a.request.p == 4416 && a.request.e == 2532 && a.request.gpu.mW == 49000)
+                    precondition(a.request.p == 3756 && JointLevels.all.contains(a.request))
                 } else {
                     precondition(a.request == .stock)
                 }
@@ -189,7 +189,7 @@ struct PanelSnapshots {
                 click(26, 294)
                 precondition(model.config[.batteryMachine] == Limit(enabled: true, value: 37))
                 model.receive(off)
-                precondition(model.config.machineBudget(off) == 37)
+                precondition(ActivePolicy(model.config, off).displayTarget == 37)
                 click(26, 294)
                 model.receive(end)
                 precondition(!model.config[.batteryMachine].enabled)
@@ -219,7 +219,7 @@ struct PanelSnapshots {
                 precondition(model.config.activeTargets.isEmpty && model.startProblem != nil)
                 click(26, 259)
                 precondition(
-                    model.config.activeTargets == [.adapterMargin] && model.config.machineBudget(end) == 91)
+                    model.config.activeTargets == [.adapterMargin] && ActivePolicy(model.config, end).displayTarget == 91)
                 click(26, 224)
                 click(254, 224)
                 guard let editor = window.firstResponder as? NSTextView else {
@@ -252,7 +252,7 @@ struct PanelSnapshots {
                 precondition(mid.index > low.index && mid != .stock && model.startProblem == nil)
                 click(215, 148)
                 precondition(model.config.mode == .automatic && model.config.gpuCap == .stock)
-                precondition(model.config.machineBudget(end) == 55 && !model.config[.temperature].enabled)
+                precondition(ActivePolicy(model.config, end).displayTarget == 55 && !model.config[.temperature].enabled)
                 click(125, 148)
                 precondition(model.config.p == p && model.config.e == e && model.config.gpuCap == mid)
                 precondition(model.canApply && model.effectiveText == "系统控制")
@@ -284,7 +284,7 @@ struct PanelSnapshots {
                 next.time += 0.2
                 model.receive(next)
                 precondition(drivers.count == 2 && model.running && !model.canApply)
-                precondition(drivers[1].lastRequest == .stock && model.effectiveText == "功耗 55 W")
+                precondition(drivers[1].lastRequest == .stock && model.effectiveText == "整机功耗 55 W")
                 click(26, 189)
                 precondition(model.canApply && !model.effectiveText.contains("均温"))
                 click(80, host.view.bounds.height - 26)
@@ -297,12 +297,18 @@ struct PanelSnapshots {
                 click(125, 148)
                 click(317, 23)
                 precondition(model.page == .settings)
-                click(100, 217)
+                click(291, 96)
+                precondition(model.config.powerScope == .cpuGPU)
+                click(185, 96)
+                precondition(model.config.powerScope == .machine)
+                click(100, 253)
                 precondition(model.page == .protection)
                 click(26, 90)
-                precondition(!model.config[.cpuPeak].enabled)
+                precondition(!model.config[.cpuMean].enabled)
+                click(26, 121)
+                precondition(!model.config[.cpuPeak].enabled && DomainChannel.parameters(model.config)[3] == 0)
                 click(24, 23)
-                click(100, 150)
+                click(100, 186)
                 precondition(model.page == .domains)
                 click(145, 60)
                 precondition(model.config.link)
@@ -317,7 +323,7 @@ struct PanelSnapshots {
                     !model.config.link && model.config.e == beforeDrag.e
                         && model.config.manualGPU == beforeDrag.manualGPU)
                 click(317, 23)
-                click(100, 115)
+                click(100, 151)
                 precondition(model.page == .goals)
                 click(24, 23)
                 click(24, 23)
@@ -341,6 +347,12 @@ struct PanelSnapshots {
             try draw(name)
             model.home()
         }
+        model.config.powerScope = .cpuGPU
+        try draw("cpu-gpu")
+        model.show(.settings)
+        try draw("settings-cpu-gpu", dark: true)
+        model.home()
+        model.config = config
         model.config.mode = .manual
         try draw("manual-stock")
         model.config.pMHz = 3096
@@ -387,7 +399,13 @@ struct PanelSnapshots {
         manual.finish()
         tick()
         let auto = drivers.last!
-        precondition(model.effectiveText == "功耗 60 W")
+        precondition(model.effectiveText == "整机功耗 60 W")
+        tick { $0.adapter = 94 }
+        precondition(model.running && !auto.closed && !model.stopping)
+        tick { $0.adapter = 45 }
+        precondition(model.effectiveText == "整机功耗 40 W" && !auto.closed)
+        tick { $0.adapter = nil }
+        precondition(model.effectiveText == "整机功耗 60 W" && !auto.closed)
         tick { sample in
             sample.clusterHold = 1
             sample.p0Fixed = 3096
@@ -413,11 +431,11 @@ struct PanelSnapshots {
             sample.eFixed = 2352
             sample.gpuTarget = 20000
         }
-        precondition(model.running && !model.stopping && model.effectiveText == "功耗 37 W")
+        precondition(model.running && !model.stopping && model.effectiveText == "整机功耗 37 W")
         precondition(model.measuredText == systemReading)
         try draw("battery-active", dark: true)
         tick()
-        precondition(model.running && !model.stopping && model.effectiveText == "功耗 60 W")
+        precondition(model.running && !model.stopping && model.effectiveText == "整机功耗 60 W")
         precondition(model.liveConfig[.batteryMachine] == Limit(enabled: true, value: 37))
         model.config.mode = .manual
         model.config.gpu = .balanced
@@ -474,7 +492,7 @@ struct PanelSnapshots {
         tick()
         precondition(model.advice?.request.p == 3096 && model.liveConfig.mode == .manual)
         delayed.waitingForAuthorization = false
-        tick { $0.cpuPeak = 106 }
+        tick { $0.cpuPeak = 114 }
         precondition(delayed.closed && !model.replacing)
         delayed.finish()
         model.acknowledgeYield()
@@ -521,12 +539,225 @@ struct PanelSnapshots {
         tick(gap)
         model.applyDraft()
         let budget = model.effectiveText
-        precondition(model.running && budget.hasPrefix("功耗"))
+        precondition(model.running && budget.hasPrefix("整机功耗"))
         tick()
         precondition(model.effectiveText == budget)
         model.stop()
         drivers.last!.finish()
         model.clearMessage()
+        // 自动调整可以观察后重试。恢复条件与用户设定的 80°C 目标分开。
+        model.config = config
+        model.config[.recoveryDelay] = 3
+        model.config[.retryLimit] = 1
+        func returned(_ s: inout Sample) {
+            s.clusterHold = 0
+            s.p0Fixed = 0
+            s.p1Fixed = 0
+            s.eFixed = 0
+            s.gpuTarget = GPUCap.stock.mW
+            s.validCPU = 112
+            s.validGPU = 44
+            s.cpuMean = 89 + clock.truncatingRemainder(dividingBy: 1)
+            s.cpuPeak = 101
+            s.gpuMean = 74 + clock.truncatingRemainder(dividingBy: 1)
+            s.gpuPeak = 81
+            s.fan0 = 1600
+            s.fan1 = 1700
+        }
+        var reference = end
+        returned(&reference)
+        reference.time = 0
+        var unneeded = model.config
+        unneeded[.fanHot].enabled = false
+        unneeded[.batterySpread].enabled = false
+        unneeded[.battery].enabled = false
+        var optional = AutomaticRecovery(config: unneeded, returnedAt: 0)
+        var missing = reference
+        missing.fan0 = nil
+        missing.batteryMax = nil
+        missing.batterySpread = nil
+        missing.time = 1
+        precondition(optional.update(missing, at: 1) == .wait, "已关闭的门禁不再单独阻止恢复")
+        missing.time = 2
+        missing.batteryFault = true
+        guard case .cancel = optional.update(missing, at: 2) else { preconditionFailure("系统实际故障始终优先") }
+        var frozen = AutomaticRecovery(config: model.config, returnedAt: 0)
+        for i in 1...12 {
+            reference.time = Double(i)
+            precondition(frozen.update(reference, at: reference.time) == .wait, "重复快照不能证明已恢复")
+        }
+        reference.time = 13
+        reference.source = "battery"
+        reference.adapter = nil
+        reference.gpuMean = 73
+        precondition(frozen.update(reference, at: 13) == .wait)
+        reference.time = 14
+        reference.source = "AC"
+        reference.adapter = 45
+        reference.cpuMean = 87
+        precondition(frozen.update(reference, at: 14) == .resume)
+        for (code, restored, allowed) in [(46,1,true), (47,1,true), (46,0,false), (42,1,false), (16,1,false)] {
+            let result = Outcome(actuator: .domains, status: Int32(code),
+                                 trace: "domain_end \(code) 1 \(restored)\ndomain_status \(code)",
+                                 before: nil, after: nil)
+            precondition(AutomaticRecovery.eligible(result, localEvent: false) == allowed)
+        }
+        tick(returned)
+        model.applyDraft()
+        let beforeRecovery = drivers.count
+        tick { returned(&$0); $0.cpuPeak = 114 }
+        precondition(drivers.last!.closed)
+        drivers.last!.finish()
+        precondition(model.running && model.recovery != nil && model.status.indicator == .yielded)
+        try draw("waiting-for-recovery")
+        tick(returned)
+        tick(returned)
+        tick { returned(&$0); $0.cpuPeak = 110 }
+        // 录制样本间隔为 250 ms。观察连续 3 秒须跨过 12 个间隔。
+        for _ in 0..<12 { tick(returned) }
+        precondition(drivers.count == beforeRecovery && model.recovery != nil)
+        tick(returned)
+        precondition(drivers.count == beforeRecovery + 1 && model.running && model.recovery == nil)
+        tick { returned(&$0); $0.gpuPeak = 105 }
+        drivers.last!.finish()
+        precondition(!model.running && model.recovery == nil, "连续触发达到配置上限后停止")
+        model.acknowledgeYield()
+        model.clearMessage()
+        tick(returned)
+        model.applyDraft()
+        tick { returned(&$0); $0.cpuPeak = 114 }
+        drivers.last!.finish()
+        precondition(model.recovery != nil)
+        model.stop()
+        precondition(!model.running && model.recovery == nil)
+        model.acknowledgeYield()
+        model.clearMessage()
+        for _ in 0..<5 { tick(returned) }
+        precondition(!model.running)
+        print("PASS  独立保护回差、重新计时、恢复上限及手动取消")
+
+        // 同一条连续订阅只保留观察权。演练应用先触发、执行端先触发及中途取消。
+        func observedDriver() -> PanelDriver {
+            model.acknowledgeYield()
+            model.clearMessage()
+            tick(returned)
+            precondition(model.canApply)
+            model.applyDraft()
+            let driver = drivers.last!
+            driver.supportsObservation = true
+            return driver
+        }
+        func receipt(_ reason: UInt64 = 0) -> StockReceipt {
+            StockReceipt(nanoseconds: UInt64((clock - 0.1) * 1e9), reason: reason)!
+        }
+        let warm = observedDriver()
+        let sessions = drivers.count
+        tick { returned(&$0); $0.gpuPeak = 106 }
+        precondition(warm.observing && warm.lastRequest == .stock && !warm.closed)
+        precondition(model.editingLocked && !model.canApply && model.status.indicator == .yielded)
+        tick(returned)
+        precondition(model.recovery == nil && warm.stockFrames == 2, "没有归还回执不能开始冷却")
+        let actualReceipt = receipt()
+        warm.receipt = actualReceipt
+        tick(returned)
+        precondition(model.recovery?.receipt == actualReceipt)
+        for _ in 0..<5 { tick(returned) }
+        tick { returned(&$0); $0.cpuPeak = 110 }
+        for _ in 0..<12 { tick(returned) }
+        precondition(warm.resumes.isEmpty && warm.observing && !model.canApply)
+        tick(returned)
+        precondition(warm.resumes == [actualReceipt] && !warm.observing && !warm.closed)
+        precondition(drivers.count == sessions && model.running && model.recovery == nil)
+        precondition(warm.lastRequest == .stock && !model.status.holding, "恢复指令不携带旧档位")
+        tick(returned)
+        precondition(warm.lastRequest == .stock, "恢复后必须重新采样")
+        tick { returned(&$0); $0.gpuPeak = 106 }
+        precondition(warm.closed, "上限次数到达时直接结束观察")
+        warm.finish()
+        precondition(!model.running && model.recovery == nil)
+
+        let autonomous = observedDriver()
+        autonomous.receipt = receipt(46)
+        tick(returned)
+        precondition(autonomous.observing && model.recovery?.receipt?.reason == .cpuHot)
+        model.stop()
+        precondition(autonomous.closed && model.stopping && model.recovery == nil)
+        autonomous.finish()
+        precondition(!model.running && autonomous.resumes.isEmpty)
+
+        let conflict = observedDriver()
+        conflict.receipt = receipt(47)
+        tick { returned(&$0); $0.gpuTarget = 17000 }
+        precondition(conflict.closed && conflict.resumes.isEmpty)
+        conflict.finish()
+        precondition(!model.running && model.recovery == nil)
+
+        let unsolicited = observedDriver()
+        unsolicited.receipt = receipt()
+        tick(returned)
+        precondition(unsolicited.closed && unsolicited.resumes.isEmpty)
+        unsolicited.finish()
+        let noReceipt = observedDriver()
+        tick { returned(&$0); $0.cpuPeak = 114 }
+        for _ in 0...4*config[.maxGap] { tick(returned) }
+        precondition(noReceipt.closed && noReceipt.resumes.isEmpty)
+        noReceipt.finish()
+        precondition(!model.running && model.recovery == nil)
+        let lost = observedDriver()
+        lost.receipt = receipt(47)
+        tick(returned)
+        precondition(lost.observing)
+        lost.close()
+        lost.finish(ok: false)
+        precondition(!model.running && model.recovery == nil && lost.resumes.isEmpty)
+        model.acknowledgeYield()
+        model.clearMessage()
+        print("PASS  同一会话已核对归还、持续冷却、重试上限、回执超时、外部冲突和异常断连")
+        // 当前机器可能在拔电后切到原厂低电量。待命不打开通道，恢复使用已应用的快照。
+        model.config = config
+        func onBatteryLow(_ s: inout Sample) {
+            returned(&s)
+            s.source = "battery"
+            s.adapter = nil
+            s.lowPower = true
+            s.gpuPPM = 3900
+        }
+        tick(returned)
+        model.applyDraft()
+        let beforeLow = drivers.count
+        tick(onBatteryLow)
+        precondition(drivers.last!.closed && model.stopping)
+        drivers.last!.finish()
+        precondition(model.running && model.recovery?.powerStandby == true)
+        for _ in 0...4 { tick(onBatteryLow) }
+        precondition(drivers.count == beforeLow && model.status.indicator == .yielded)
+        try draw("system-low-power")
+        tick(returned)
+        precondition(model.running && model.recovery == nil && drivers.count == beforeLow + 1)
+        model.stop()
+        drivers.last!.finish()
+        model.clearMessage()
+        tick(onBatteryLow)
+        precondition(model.canApply)
+        let beforeWaiting = drivers.count
+        model.applyDraft()
+        precondition(model.running && model.recovery?.powerStandby == true && drivers.count == beforeWaiting)
+        model.stop()
+        tick(returned)
+        precondition(drivers.count == beforeWaiting && !model.running)
+        model.acknowledgeYield()
+        model.clearMessage()
+        // 只有原厂限制、没有低电量证据时不能重新套用设置。
+        model.applyDraft()
+        let factory = drivers.last!
+        factory.complete(Outcome(actuator: .domains, status: 16,
+            trace: "domain_end 16 1 1\\ndomain_status 16", before: nil, after: nil))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        tick(returned)
+        precondition(!model.running && model.recovery == nil)
+        model.acknowledgeYield()
+        model.clearMessage()
+        print("PASS  真实低电量信号待命、系统恢复后复核、取消待命、其他原厂限制不重启")
         var pressure = end
         pressure.thermal = 1
         pressure.time = clock
@@ -545,7 +776,24 @@ struct PanelSnapshots {
     }
 }
 
-private final class PanelDriver: SessionDriver {
+private final class PanelDriver: ObservingSession {
+    var supportsObservation = false
+    var receipt: StockReceipt?
+    var resumes = [StockReceipt]()
+    var observing = false
+    var stockFrames = 0
+    func receiveStock() throws -> StockReceipt? {
+        defer { receipt = nil }
+        return receipt
+    }
+    func observeStock(_ sample: Sample, resume: StockReceipt?) throws {
+        precondition(supportsObservation && !closed)
+        if let resume { resumes.append(resume) }
+        observing = resume == nil
+        stockFrames += 1
+        lastRequest = .stock
+        lastStep = GPUCap.stock.index
+    }
     let config: Settings
     let before: PowerModes? = nil
     let complete: (Outcome) -> Void
@@ -558,7 +806,7 @@ private final class PanelDriver: SessionDriver {
         self.complete = complete
     }
     func send(_ advice: Advice, sample: Sample) throws {
-        precondition(!closed && !advice.stop)
+        precondition(!closed && !advice.stop && !observing)
         lastRequest = advice.request
         lastStep = advice.step
     }

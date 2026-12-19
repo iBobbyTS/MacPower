@@ -52,6 +52,16 @@ struct Sample {
     var package: Double?
     var cpu: Double?
     var gpu: Double?
+    var activeCores: Double?
+    var cpuDeltaMJ, aneDeltaMJ, dramDeltaMJ: Double?
+    var gpuKnownGap: Bool
+    var gpuVisiblePeak: Double?
+    var gpuMeanUpper: Double?
+    // 两路均为本次采样区间的能量差。缺任一项都不拿封装或旧值代替。
+    var processorWatts: Double? {
+        guard let cpu, let gpu, cpu.isFinite, gpu.isFinite, cpu >= 0, gpu >= 0 else { return nil }
+        return cpu + gpu
+    }
     var cpuSensorTotal: Int?
     var validCPU: Int?
     var validGPU: Int?
@@ -102,10 +112,24 @@ struct Sample {
         batterySpread = number("batteryPairDeltaC")?.doubleValue
         fan0 = number("fan0RPM")?.doubleValue
         fan1 = number("fan1RPM")?.doubleValue
-        system = number("systemW")?.doubleValue
-        package = number("packageW")?.doubleValue
-        cpu = number("cpuW")?.doubleValue
-        gpu = number("gpuEnergyW")?.doubleValue
+        func power(_ key: String) -> Double? {
+            guard let w = number(key)?.doubleValue, (0..<1000).contains(w) else { return nil }
+            return w
+        }
+        system = power("systemW")
+        package = power("packageW")
+        cpu = power("cpuW")
+        gpu = power("gpuEnergyW")
+        if let cores = d["coreActive"] as? [String: NSNumber], cores.count == 14,
+           cores.values.allSatisfy({ (0...1).contains($0.doubleValue) }) {
+            activeCores = cores.values.reduce(0) { $0 + $1.doubleValue }
+        }
+        cpuDeltaMJ = number("cpuDeltaMJ")?.doubleValue
+        aneDeltaMJ = number("aneDeltaMJ")?.doubleValue
+        dramDeltaMJ = number("dramDeltaMJ")?.doubleValue
+        gpuKnownGap = number("gpuKnownGap")?.boolValue == true
+        gpuVisiblePeak = number("gpuVisiblePeakC")?.doubleValue
+        gpuMeanUpper = number("gpuMeanUpperC")?.doubleValue
         cpuSensorTotal = number("sensorCount")?.intValue
         validCPU = number("validSensors")?.intValue
         validGPU = number("gpuSensorCount")?.intValue
@@ -145,6 +169,10 @@ struct Sample {
             || (number("schedulerLimitPct")?.intValue ?? 100) < 100
             || (number("availableCPUs")?.intValue ?? 14) < 14
     }
+    func cpuPending(_ request: DomainRequest) -> Bool {
+        (request.p != 0 || request.e != 0) && !hasCPURequest
+            && matches(DomainRequest(gpu: request.gpu))
+    }
     func matches(_ request: DomainRequest) -> Bool {
         func follows(_ v: Int?) -> Bool {
             guard let v else { return false }
@@ -159,9 +187,16 @@ struct Sample {
             && gpuTarget == request.gpu.mW
     }
     // A recognized group pattern permits waiting, never authorizes a CPU write.
+    var waitingForGPU: Bool {
+        gpuKnownGap && gpuMean == nil && gpuPeak == nil && gpuVisiblePeak != nil
+            && (validGPU == 42 || validGPU == 43)
+    }
     var waitingForTemperature: Bool {
+        waitingForCPU && validGPU == 44 && gpuMean != nil && gpuPeak != nil
+    }
+    var waitingForCPU: Bool {
         knownGap && referenceCPU != nil && visiblePeak != nil && cpuMean == nil && cpuPeak == nil
-            && cpuSensorTotal == 112 && validGPU == 44 && gpuMean != nil && gpuPeak != nil
+            && cpuSensorTotal == 112
             && validCPU.map { $0 > 0 && $0 < 112 && unavailableTp == 112 - $0 } == true
     }
     var displayTemperature: Double? {
@@ -221,14 +256,15 @@ struct Sample {
     func measurement(_ rule: Rule, _ config: Settings) -> Double? {
         switch rule {
         case .temperature: return temperature
-        case .machine, .batteryMachine, .adapterMargin: return system
-        case .package: return package
+        case .machine, .batteryMachine: return config.powerScope.watts(self)
+        case .adapterMargin: return system
         case .eAbove: return e.above(config.referenceE)
         case .pAbove:
             guard let a = p0.above(config.referenceP), let b = p1.above(config.referenceP) else { return nil }
             return max(a, b)
-        case .followMean: return cpuMean
-        case .followPeak, .cpuPeak: return cpuPeak
+        case .cpuMean: return cpuMean
+        case .cpuPeak: return cpuPeak
+        case .gpuMean: return gpuMean
         case .gpuPeak: return gpuPeak
         case .battery: return batteryMax
         case .batterySpread: return batterySpread

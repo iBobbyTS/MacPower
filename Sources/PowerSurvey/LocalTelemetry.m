@@ -315,24 +315,12 @@ static NSDictionary *states(NSDictionary *channel, BOOL isP) {
       "Tg1c", "Tg1d", "Tg1k", "Tg1l", "Tg21", "Tg22", "Tg2H", "Tg2I", "Tg2P",
       "Tg2Q", "Tg2X", "Tg2Y", "Tg2f", "Tg2g", "Tg2n", "Tg2o", "Tg33", "Tg34",
       "Tg3J", "Tg3K", "Tg3Z", "Tg3a", "Tg3h", "Tg3i", "Tg3p", "Tg3q"};
-  const size_t count = sizeof(keys) / sizeof(keys[0]);
-  double sum = 0, peak = -INFINITY;
-  size_t valid = 0;
-  for (size_t i = 0; i < count; ++i) {
-    NSNumber *v = readNumeric(keys[i], "flt ", 1, 160);
-    if (!v)
-      continue;
-    valid++;
-    peak = fmax(peak, v.doubleValue);
-    sum += v.doubleValue;
+  _Static_assert(sizeof(keys) / sizeof(keys[0]) == MPGPUChannelCount, "GPU probe count");
+  MPGPUProbes bank = {0};
+  for (size_t i = 0; i < MPGPUChannelCount; ++i) {
+    addGPUProbe(&bank, readNumeric(keys[i], "flt ", -4, MPGPUProbeMaximum));
   }
-  if (valid != count)
-    return @{@"gpuSensorCount" : @(valid)};
-  return @{
-    @"gpuSensorCount" : @(valid),
-    @"gpuPeakC" : @(peak),
-    @"gpuMeanC" : @(sum / count)
-  };
+  return gpuProbeSummary(bank);
 }
 - (void)dealloc {
   if (conn) {

@@ -7,7 +7,9 @@
 // Private event layout verified on Mac16,5 / 26A434 only.
 // Store event time and index together so the control loop cannot mix two events.
 static _Atomic uint64_t selected[3];
-static atomic_uint online;
+// Keep an unobserved trace distinct from every hardware mask, including zero.
+enum { topologyUnknown = 8 };
+static atomic_uint online = topologyUnknown;
 static atomic_bool armed, invalid, restriction, finished;
 static uint64_t origin;
 static atomic_uint observedMHz[3];

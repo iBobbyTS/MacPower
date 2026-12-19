@@ -15,6 +15,38 @@ int main(int argc, char **argv) {
   @autoreleasepool {
     (void)sensor_init;
     (void)smcSnapshot;
+    MPGPUProbes bank = {0};
+    for (int i=0; i<42; ++i) addGPUProbe(&bank,@85);
+    MPGPUProbes two=bank;
+    addGPUProbe(&two,@0);
+    addGPUProbe(&two,@(-4));
+    NSDictionary *partial=gpuProbeSummary(two);
+    assert([partial[@"gpuKnownGap"] boolValue] && !partial[@"gpuMeanC"] && !partial[@"gpuPeakC"]);
+    assert([partial[@"gpuMeanUpperC"] doubleValue] == (42*85+320)/44.0);
+    addGPUProbe(&bank,@96);
+    for (NSNumber *v in @[@0,@(-4)]) {
+      MPGPUProbes one=bank;
+      addGPUProbe(&one,v);
+      partial=gpuProbeSummary(one);
+      assert([partial[@"gpuSensorCount"] intValue]==43 && [partial[@"gpuVisiblePeakC"] intValue]==96);
+      assert([partial[@"gpuMeanUpperC"] doubleValue] == (42*85+96+160)/44.0);
+      assert([partial[@"gpuVisibleSumC"] doubleValue] == 42*85+96 && !partial[@"gpuMeanC"]);
+    }
+    for (NSNumber *v in @[@0.1,@161,@(NAN),@(INFINITY)]) {
+      MPGPUProbes unknown=bank;
+      addGPUProbe(&unknown,v);
+      partial=gpuProbeSummary(unknown);
+      assert(!partial[@"gpuKnownGap"] && !partial[@"gpuMeanUpperC"] && !partial[@"gpuMeanC"]);
+    }
+    addGPUProbe(&bank,nil);
+    assert(!gpuProbeSummary(bank)[@"gpuMeanUpperC"]);
+    addGPUProbe(&bank,@88);
+    assert([gpuProbeSummary(bank)[@"gpuMeanC"] doubleValue] == (42*85+96+88)/44.0);
+    assert(!gpuProbeSummary(bank)[@"gpuMeanUpperC"]);
+    MPGPUProbes many={0};
+    for (int i=0;i<44;++i) addGPUProbe(&many,i<3?@(-4):@52);
+    assert(!gpuProbeSummary(many)[@"gpuKnownGap"] && !gpuProbeSummary(many)[@"gpuMeanUpperC"]);
+    puts("PASS  GPU 单路及双路缺样按实测和求保护上界，未知码、读取失败和整组缺失无推算");
     NSMutableDictionary *raw = [NSMutableDictionary dictionary];
     for (NSString *prefix in @[@"Tp0",@"Tp2",@"Te0"]) {
       for (int j=0;j<([prefix hasPrefix:@"Te"]?10:51);j++)

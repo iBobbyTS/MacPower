@@ -36,12 +36,13 @@ alive || exit 30
 trap finish EXIT
 trap 'exit 32' INT TERM HUP
 while alive; do
-  /usr/bin/pmset -g batt | /usr/bin/grep -q "AC Power" || exit 33
   expected=$original
   if [ "$owned" = 1 ]; then expected=1; fi
   seen=$(mode)
   if [ "$seen" != "$expected" ]; then owned=0; exit 34; fi
-  if [ -d "$channel/low" ]; then
+  # This actuator only owns the AC preference. On battery, restore it and
+  # keep the channel alive until an applicable AC request arrives.
+  if [ -d "$channel/low" ] && /usr/bin/pmset -g batt | /usr/bin/grep -q "AC Power"; then
     if [ "$owned" = 0 ]; then
       alive && [ -d "$channel/low" ] || break
       [ "$(mode)" = "$original" ] || exit 34

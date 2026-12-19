@@ -6,6 +6,16 @@
 #include <string.h>
 #include <unistd.h>
 
+// Domain frames have four UInt64 words. Normal targets must always carry a
+// nonzero valid GPU budget. Reserved control frames never contain a target.
+// [time, pause, 0, 0] -> verified [return time, cause] from the worker.
+// [time, resume, return time, 0] only unlocks observation of new requests.
+enum {
+  MPDomainObserveReturns = 4,
+  MPDomainPause = 1,
+  MPDomainResume = 2
+};
+
 // Each authorization has a private listening endpoint owned by the GUI.
 // No command is sent until a privileged peer connects.
 static inline int MPControlSocket(const char *path, int server) {

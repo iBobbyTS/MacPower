@@ -58,6 +58,8 @@ struct Outcome {
             case 43: return "原厂选档缺失或过期"
             case 44: return "控制日志写入失败"
             case 45: return "未能确认双簇在线和连续完整采样"
+            case 46: return "CPU 达到跟随保护温度"
+            case 47: return "CPU 温度通道暂时停报"
             case 80, 81: return "独立监护发现执行端超时或退出"
             case 13: return "驱动未完整接受请求"
             case 16: return "原厂约束变化，已停止调节"
@@ -96,7 +98,28 @@ protocol SessionDriver: AnyObject {
     func close()
 }
 
-final class ControlSession: SessionDriver {
+struct StockReceipt: Equatable {
+    enum Reason: UInt64 { case requested = 0, cpuHot = 46, cpuCoverage = 47 }
+    let nanoseconds: UInt64
+    let reason: Reason
+    var time: Double { Double(nanoseconds) / 1e9 }
+
+    init?(nanoseconds: UInt64, reason: UInt64) {
+        guard nanoseconds > 0, let result = Reason(rawValue: reason) else { return nil }
+        self.nanoseconds = nanoseconds
+        self.reason = result
+    }
+}
+
+// On a recoverable thermal handback only the event subscription and the
+// authenticated connection survive. A receipt cannot authorize a setpoint.
+protocol ObservingSession: SessionDriver {
+    var supportsObservation: Bool { get }
+    func receiveStock() throws -> StockReceipt?
+    func observeStock(_ sample: Sample, resume: StockReceipt?) throws
+}
+
+final class ControlSession: ObservingSession {
     let config: Settings
     let process = Process()
     let before: PowerModes?
@@ -139,7 +162,7 @@ final class ControlSession: SessionDriver {
                 throw ControlError.failure("无法建立 GPU 管道")
             }
             process.executableURL = gpuExecutable
-            process.arguments = [String(c[.heartbeat]), c.supportsBattery ? "1" : "0"]
+            process.arguments = [String(c[.heartbeat]), "1"]
         case .system:
             guard let modes = PowerModes.read(), modes.ac != 1 else {
                 throw ControlError.failure("未确认接电配置，或已开启低电量模式")
@@ -178,13 +201,34 @@ final class ControlSession: SessionDriver {
         }
     }
 
+    var supportsObservation: Bool {
+        config.automaticReentry && domains?.connected == true && !closed
+    }
+    func receiveStock() throws -> StockReceipt? {
+        guard supportsObservation, let domains else { throw ControlError.failure("未连接三域执行端") }
+        return try domains.receiveStock()
+    }
+    func observeStock(_ sample: Sample, resume: StockReceipt?) throws {
+        guard supportsObservation, let domains, sample.isFresh(at: continuousTime(), config) else {
+            throw ControlError.failure("无法核对观察会话")
+        }
+        if let resume {
+            guard sample.time > resume.time, sample.matches(.stock), sample.clusterHold == 0 else {
+                throw ControlError.failure("没有新的原厂读回")
+            }
+        }
+        try domains.observeStock(at: sample.time, resume: resume)
+        lastRequest = .stock
+        lastStep = GPUCap.stock.index
+        changedAt = nil
+    }
+
     func send(_ advice: Advice, sample: Sample) throws {
         let now = continuousTime()
         guard !closed, (config.actuator != .gpu || process.isRunning), !advice.stop,
             (0...config.maxStep).contains(advice.step)
-                || (config.supportsBattery && advice.request == .stock && advice.step == GPUCap.stock.index),
-            now >= sample.time,
-            now - sample.time <= Double(config[.maxGap])
+                || (config.mode == .automatic && config.actuator != .system && advice.request == .stock && advice.step == GPUCap.stock.index),
+            sample.isFresh(at: now, config)
         else {
             close()
             throw ControlError.failure("会话结束或样本过期")

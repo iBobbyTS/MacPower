@@ -16,6 +16,13 @@ struct SettingsPage: View {
                 ForEach(MenuMetric.allCases, id: \.self) { Text($0.name).tag($0) }
             }.labelsHidden().pickerStyle(.menu).disabled(model.locked).frame(width: 135)
         }
+        HStack {
+            Text("功率目标")
+            Spacer()
+            Picker("功率目标", selection: $model.config.powerScope) {
+                ForEach(PowerScope.allCases, id: \.self) { Text($0.title).tag($0) }
+            }.labelsHidden().pickerStyle(.segmented).frame(width: 180).disabled(model.locked)
+        }
         Divider()
         VStack(spacing: 2) {
             MenuRow(title: Page.goals.rawValue, value: model.config.automaticActuator.title) { model.show(.goals) }

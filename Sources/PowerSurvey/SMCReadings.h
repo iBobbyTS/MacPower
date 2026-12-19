@@ -138,6 +138,46 @@ typedef struct {
   bool unknown;
 } MPProbeBank;
 
+enum { MPGPUChannelCount = 44, MPGPUProbeMaximum = 160 };
+
+typedef struct {
+  size_t valid, missing;
+  double sum, peak;
+} MPGPUProbes;
+
+static inline void addGPUProbe(MPGPUProbes *bank, NSNumber *value) {
+  if (!value) return;
+  double c = value.doubleValue;
+  if (c == -4 || c == 0) {
+    bank->missing++;
+    return;
+  }
+  if (!isfinite(c) || c < 1 || c > MPGPUProbeMaximum) return;
+  bank->valid++;
+  bank->sum += c;
+  bank->peak = fmax(bank->peak, c);
+}
+
+static inline NSDictionary *gpuProbeSummary(MPGPUProbes bank) {
+  NSMutableDictionary *v = [@{@"gpuSensorCount": @(bank.valid)} mutableCopy];
+  if (bank.valid == MPGPUChannelCount && !bank.missing) {
+    v[@"gpuPeakC"] = @(bank.peak);
+    v[@"gpuMeanC"] = @(bank.sum / MPGPUChannelCount);
+  } else {
+    if (bank.valid) v[@"gpuVisiblePeakC"] = @(bank.peak);
+    // Only explicit sentinel values count. A failed or out-of-range read
+    // leaves a hole in the total and cannot qualify for the short grace.
+    if (bank.missing > 0 && bank.missing <= 2 &&
+        bank.valid + bank.missing == MPGPUChannelCount) {
+      v[@"gpuKnownGap"] = @YES;
+      v[@"gpuVisibleSumC"] = @(bank.sum);
+      // This is a safety bound, never an estimate for display or regulation.
+      v[@"gpuMeanUpperC"] = @((bank.sum + bank.missing * MPGPUProbeMaximum) / MPGPUChannelCount);
+    }
+  }
+  return v;
+}
+
 static void addProbe(MPProbeBank banks[3], uint32_t key, float c) {
   unsigned prefix = (key >> 8) & 255, suffix = key & 255;
   bool te = (key >> 16) == (tag("Te00") >> 16);

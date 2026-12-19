@@ -16,12 +16,13 @@ enum Page: String {
         switch self {
         case .home: 418
         case .goals: 310
-        case .settings: 424
+        case .settings: 460
         case .domains: 278
-        case .response: 476
+        case .response: 594
         case .help: 412
-        case .readings: 574
-        case .protection, .diagnostics: 522
+        case .readings: 656
+        case .protection: 650
+        case .diagnostics: 522
         }
     }
 }
@@ -193,6 +194,8 @@ struct Panel: View {
     private var state: String {
         if model.replacing { return "正在切换…" }
         if model.stopping { return "正在恢复…" }
+        if model.recovery != nil || model.status.indicator == .yielded { return "系统接管" }
+        if model.running && model.status.waitingCPU { return "CPU 预检中" }
         if model.running { return model.liveConfig.mode.title }
         switch model.status.indicator {
         case .idle: return "仅监测"
@@ -221,7 +224,9 @@ struct Panel: View {
                     Button {
                         model.stop()
                     } label: {
-                        Text(model.replacing ? "取消切换" : model.stopping ? "正在核对…" : "恢复系统控制")
+                        Text(model.recovery?.powerStandby == true ? "取消待命" :
+                             model.recovery != nil ? "取消自动恢复" :
+                             model.replacing ? "取消切换" : model.stopping ? "正在核对…" : "恢复系统控制")
                             .frame(maxWidth: .infinity)
                     }.disabled(model.stopping && !model.replacing)
                 }
