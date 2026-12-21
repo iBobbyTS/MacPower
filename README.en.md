@@ -62,4 +62,4 @@ Share your chip, Mac model identifier, macOS build, and test results in [Issues]
 
 [Build and test](docs/development.md) · [Control flow and logs](docs/implementation.md) · [Research findings](docs/research/README.md) · [Research tools and data](Research/README.md) · [Engineering notes](docs/engineering-notes/README.md)
 
-MacPower is available under the [MIT License](LICENSE). Parts of the telemetry implementation draw on [macmon](https://github.com/vladkens/macmon). The app includes its [third-party license](Sources/PowerSurvey/macmon-LICENSE.txt).
+MacPower's original code and documentation are licensed under the [MITNC-1.0 License](LICENSE). Parts of the telemetry implementation draw on [macmon](https://github.com/vladkens/macmon); those upstream portions remain under the [MIT License](Sources/PowerSurvey/macmon-LICENSE.txt). See [third-party notices](THIRD_PARTY_NOTICES.md).
