@@ -140,6 +140,9 @@ struct DiagnosticsPage: View {
         InfoRow("保持核心簇在线", s?.clusterHold.map { $0 == 1 ? "开启" : "关闭" } ?? "—")
         InfoRow("固定请求 P0 / P1 / E", pair(s?.p0Fixed, s?.p1Fixed) + " / " + (s?.eFixed.map(String.init) ?? "—"))
         InfoRow("AGX 绝对目标", mwText(s?.gpuTarget))
+        if let feedback = s?.feedback {
+            InfoRow("GPU 跟随", feedback.cap.name + " · " + feedback.phase.name)
+        }
         InfoRow("原厂 PPM 上限", mwText(s?.gpuPPM))
         InfoRow("CLTM / PPM 性能", pair(s?.gpuCLTMPerf, s?.gpuPPMPerf))
         InfoRow(

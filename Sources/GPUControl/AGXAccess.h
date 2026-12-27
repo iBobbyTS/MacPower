@@ -1,6 +1,6 @@
 #pragma once
 #import "PowerLevels.h"
-// 每个命令行执行端只持有一个 AGX 服务。所有写入集中在 changeTarget。
+// 每个命令行执行端只持有一个 AGX 服务。策略先核对归属，底层只提交一个字段。
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPSKeys.h>
@@ -38,7 +38,7 @@ static int number(NSString *s) {
 enum { baseline = MPGPUBase };
 typedef struct {
   int target, chip, ppm, ct, pt;
-  BOOL ac, normal, battery;
+  BOOL ac, normal, battery, pressure;
 } View;
 static View view(void) {
   CFTypeRef source = IOPSCopyPowerSourcesInfo();
@@ -50,13 +50,13 @@ static View view(void) {
   if (source)
     CFRelease(source);
   NSProcessInfo *p = NSProcessInfo.processInfo;
+  BOOL pressure=p.thermalState != NSProcessInfoThermalStateNominal;
   View v = {.chip = number(@"GPUMaxPower"),
             .ppm = number(@"PPMGPUPowerMax"),
             .ct = number(@"CLTMPerfMax"),
             .pt = number(@"PPMPerfMax"),
             .ac = ac, .battery = battery,
-            .normal = (!p.lowPowerModeEnabled &&
-                       p.thermalState == NSProcessInfoThermalStateNominal)};
+            .normal = (!p.lowPowerModeEnabled && !pressure), .pressure=pressure};
   v.target = number(@"MaxGPUAbsolutePower");
   return v;
 }
@@ -71,20 +71,20 @@ static void show(const char *tag, View v) {
          tag, ns(), v.target, v.chip, v.ppm, v.ct, v.pt, v.ac, v.normal);
   fflush(stdout);
 }
-static int changeTarget(int from, int to) {
+static kern_return_t submitAGX(int target) {
+  NSDictionary *d = @{@"SetMaxGPUAbsolutePower": @YES, @"AbsoluteTarget": @((int64_t)target)};
+  return IORegistryEntrySetCFProperties(agx, (__bridge CFDictionaryRef)d);
+}
+static inline int changeTarget(int from, int to) {
   if (from == to || !MPGPUAllowed(from) || !MPGPUAllowed(to))
     return 5;
-  NSDictionary *d =
-      @{@"SetMaxGPUAbsolutePower" : @YES,
-        @"AbsoluteTarget" : @((int64_t)to)};
   View v = view();
   // 撤回本会话仍持有的绝对目标时，热状态、电源或独立 PPM 预算可能已改变。
   if (to == baseline ? (v.target != from || v.chip != baseline) : !clearState(v, from)) {
     show("conflict", v);
     return 6;
   }
-  kern_return_t rc =
-      IORegistryEntrySetCFProperties(agx, (__bridge CFDictionaryRef)d);
+  kern_return_t rc = submitAGX(to);
   printf("request %llu %d -> %d status=0x%08x\n", ns(), from, to, rc);
   fflush(stdout);
   return rc ? 7 : 0;

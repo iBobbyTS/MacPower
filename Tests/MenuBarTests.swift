@@ -698,7 +698,88 @@ func indicatorTests(_ defaults: Settings) {
     check(status.indicator == .yielded && status.systemReason == end.reason, "状态显示保留实际退让原因")
 }
 
+func gpuFeedbackTests(_ defaults: Settings) {
+    func reply(_ cap: UInt32, _ phase: UInt32) -> DomainFeedback? {
+        DomainFeedback(stamp: 1_000_000_000, word: MPFeedbackWord(cap, phase, 0, 12))
+    }
+    check(reply(21001, 1) == nil && reply(21000, 0) == nil && reply(112899, 1) == nil &&
+          reply(21000, 11) == nil, "回执拒绝无效档位、状态和归还组合")
+    check(DomainFeedback(stamp: 1, word: 49) == nil, "归还凭证不能被解成反馈")
+    var s = fixture(1, w: 95, temp: 87)
+    s.validCPU = 112
+    s.validGPU = 44
+    s.gpuTarget = 22086
+    let cap = GPUCap(mW: 21000)
+    let cpu = DomainRequest(p: 3096, e: 1788, gpu: cap)
+    var only = defaults
+    only.mode = .manual
+    only.gpu = cap
+    var scoped = s
+    scoped.gpuTarget = GPUCap.stock.mW
+    scoped.cpuLimited = true
+    check(Governor.canStart(scoped, only, now: 1) == nil, "CPU 独立性能限制不阻止仅 GPU")
+    check(Governor.canStart(scoped, defaults, now: 1) != nil, "接管 CPU 前仍核对性能限制")
+    scoped.warning = true
+    check(Governor.canStart(scoped, only, now: 1) != nil, "整机热警告始终生效")
+    scoped.warning = false
+    scoped.cpuPeak = 114
+    check(Governor.canStart(scoped, only, now: 1) != nil, "CPU 热点硬保护始终生效")
+    scoped = s
+    scoped.validGPU = 16
+    scoped.gpuMean = nil
+    scoped.gpuPeak = nil
+    scoped.gpuVisiblePeak = 1.8
+    var interrupted = Governor(defaults, initial: s)
+    let handback = interrupted.update(scoped)
+    check(handback.stop && handback.recovery == .coverage && handback.request == .stock,
+          "GPU 仅余 16 路时不猜测温度、不写入，保留自动恢复")
+    check(Governor.canStart(s, defaults, now: 1) == nil, "独立原厂 GPU 预算不再阻止三域预检")
+    check(Governor.canStart(s, only, now: 1) != nil &&
+          Protection(only, s, helperGPU: true).startProblem(now: 1) == nil, "独立 GPU 需要可验证跟随路径")
+    var bad = s
+    bad.gpuTarget = 0
+    check(Governor.canStart(bad, defaults, now: 1) != nil, "GPU 读值无效仍不可启动")
+    bad = s
+    bad.gpuPPM = 4500
+    check(Governor.canStart(bad, defaults, now: 1) != nil, "独立 PPM 收紧仍阻止所有域")
+    s.expectsFeedback = true
+    s.gpuTarget = 21000
+    var status = ControlStatus()
+    status.observe(s, domains: DomainRequest(gpu: cap))
+    check(!status.holding && !s.matches(DomainRequest(gpu: cap)), "恰好同值不能冒领")
+    s.feedback = reply(21000, 2)
+    status.observe(s, domains: DomainRequest(gpu: cap))
+    check(!status.holding && s.acceptsGPU(cap), "原厂同值不是应用持有")
+    s.feedback = reply(21000, 1)
+    status.observe(s, domains: DomainRequest(gpu: cap))
+    check(status.holding && s.cpuPending(cpu), "GPU 已回读，CPU 继续预检")
+    s = acknowledged(s, cpu)
+    s.gpuTarget = 19104
+    s.feedback = reply(21000, 2)
+    status.observe(s, domains: cpu)
+    check(status.holding && s.matches(cpu) && !s.holdsGPU(cap), "GPU 跟随更低原厂目标，CPU 仍生效")
+    s.feedback = reply(21000, 3)
+    s.gpuTarget = 20999
+    check(!s.holdsGPU(cap) && s.matches(cpu) && !s.matches(.stock), "仅观察时确认 CPU，不误报归还")
+    var history = RollingWindow()
+    for time in 0...5 {
+        s.time = Double(time)
+        history.add(s, maxGap: 3)
+    }
+    let decision = Regulation(history,s,defaults,partial:false)
+    let gpuOnly = DomainRequest(p: 3096, e: 1788, gpu: .economy)
+    check(decision.savings(from:cpu,to:gpuOnly,sample:s,pendingCPU:false) == 0, "未核对来源的 GPU 不计入调档收益")
+    let index = JointLevels.all.firstIndex { $0.gpu == cap }!
+    let level = JointLevels.all[index]
+    let next = decision.candidate(config:defaults,sample:s,from:level,position:index)
+    check(next != nil && (next!.request.p < level.p || next!.request.e < level.e), "只读 GPU 不消耗 CPU 降档机会")
+    check(decision.candidate(config:defaults,sample:s,from:level,position:index,pendingCPU:true) == nil,
+          "GPU 不可写且 CPU 未预检时无虚假降档")
+    print("PASS  GPU 跟随反馈、控制权、独立限制、仅观察及 CPU 联动")
+}
+
 func domainTests(_ defaults: Settings) throws {
+    gpuFeedbackTests(defaults)
     var guards = defaults
     guards[.cpuMean].value = 82
     guards[.cpuPeak].enabled = false
@@ -1416,6 +1497,14 @@ func returningTemperatureTests(_ defaults: Settings) {
         }
         return s
     }
+    var hotConfig = c
+    hotConfig[.adapterMargin].enabled = true
+    var resumed = Governor(hotConfig, initial: warm(0, 93), confirmedHot: true)
+    var cooled = resumed
+    var unsafe = resumed
+    check(resumed.update(warm(1, 94)).request.p > 0, "高温已确认，下一份完整样本立即送出降档，不等待功率窗口")
+    check(cooled.update(warm(1, 72)).request == .stock, "恢复后温度回落不沿用超温判定")
+    check(unsafe.update(warm(1, 102)).stop, "高温恢复仍执行硬保护")
     var g = Governor(c, initial: warm(0, nil))
     for i in 0...5 {
         let a = g.update(warm(i, nil))
@@ -1619,6 +1708,30 @@ func returningTemperatureTests(_ defaults: Settings) {
           "预检中出现单帧已知 GPU 缺样，保持已核对的 GPU，不提升任何上限")
     let confirmed = starting.update(acknowledged(loaded(9), first))
     check(!confirmed.stop && confirmed.request == first, "完整读数与 CPU 读回恢复后继续")
+    var cpuLoss = starting
+    var idle = acknowledged(warm(10, nil), first)
+    idle.visiblePeak = 80
+    let keptGPU = cpuLoss.update(idle)
+    check(!keptGPU.stop && keptGPU.request == DomainRequest(gpu: first.gpu) && cpuLoss.waitingForCPUCooling,
+          "已知 CPU 成组停报仅撤回 CPU，保留已核对 GPU 目标")
+    var split = starting
+    var loss = acknowledged(loaded(10), first)
+    loss.validGPU = 41
+    loss.gpuMean = nil
+    loss.gpuPeak = nil
+    loss.gpuVisiblePeak = 66.39
+    let cpuOnly = DomainRequest(p: first.p, e: first.e)
+    let isolated = split.update(loss)
+    check(!isolated.stop && isolated.request == cpuOnly && isolated.missing, "41/44 路仅撤回 GPU，保持双 P 和 E 上限")
+    var conflict = starting
+    var foreignCPU = loss
+    foreignCPU.clusterHold = 0
+    check(conflict.update(foreignCPU).stop, "不能在核心簇保持失效时保留 CPU")
+    var danger = starting
+    loss.gpuVisiblePeak = 109
+    check(danger.update(loss).stop, "缺样不能屏蔽可见热点硬保护")
+    check(split.update(acknowledged(loaded(11), cpuOnly)).request == cpuOnly, "单帧恢复不能重写 GPU")
+    check(split.update(acknowledged(loaded(12), cpuOnly)).request == first, "核对并刷新后只恢复 GPU")
     print("PASS  已知停报和实测连续高温分开判断，恢复后仍执行回差与确认")
 }
 

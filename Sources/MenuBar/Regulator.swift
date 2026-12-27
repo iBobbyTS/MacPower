@@ -12,7 +12,8 @@ struct Regulation {
     let cpu: Double?
     let partial: Bool
 
-    init(_ history: RollingWindow, _ s: Sample, _ c: Settings, partial: Bool, policy: ActivePolicy? = nil) {
+    init(_ history: RollingWindow, _ s: Sample, _ c: Settings, partial: Bool, policy: ActivePolicy? = nil,
+         confirmedHot: Bool = false) {
         self.partial = partial
         let window = Double(c[.window])
         let b = PowerBudget(history, config: c, sample: s, policy: policy)
@@ -45,14 +46,16 @@ struct Regulation {
         let thermal = c[.temperature]
         // 已知传感器短缺样恢复后，第一份完整高温读数可以启动持续超标计时，
         // 仍须通过持续时间、读回、在线和独立测温检查。参考温度不进入反馈。
+        let verifiedHeat = confirmedHot && c.actuator == .domains && thermal.enabled && !partial
+            && s.validCPU == 112 && s.validGPU == 44 && (s.temperature ?? 0) > thermal.amount + 0.35
         let returningHot = thermal.enabled && recent == nil && !partial
             && s.validCPU == 112 && s.validGPU == 44 && (s.temperature ?? 0) > thermal.amount + 0.35
             && history.rows.contains {
                 s.time - $0.time < window && ($0.waitingForTemperature || $0.waitingForGPU)
             }
         if thermal.enabled && complete == nil { allowRaise = false }
-        ready = b.ready && (!thermal.enabled || recent != nil || partial || returningHot || excess > 0)
-        if thermal.enabled, let now = s[keyPath: key], recent != nil || returningHot {
+        ready = verifiedHeat || b.ready && (!thermal.enabled || recent != nil || partial || returningHot || excess > 0)
+        if thermal.enabled, let now = s[keyPath: key], recent != nil || returningHot || verifiedHeat {
             let actual = recent.map { 0.6 * $0 + 0.4 * now } ?? now
             let forecast = actual + slope * Double(c[.leadMS]) / 1000
             let error = actual - thermal.amount
@@ -93,7 +96,7 @@ struct Regulation {
             let scale = streaming ? 0.85 : 1
             result += max(0, cpu * (1 - ratio) * scale)
         }
-        if next.gpu.mW < current.gpu.mW, let gpu {
+        if s.feedback?.phase != .readOnly, next.gpu.mW < current.gpu.mW, let gpu {
             result += max(0, gpu - Double(next.gpu.mW) / 1000)
         }
         return result
@@ -115,7 +118,7 @@ struct Regulation {
             let share = e + p > 0 ? e / (e + p) : 0
             increase += cpu * share * (Double(next.e) / Double(current.e) - 1)
         }
-        if next.gpu.mW > current.gpu.mW {
+        if s.feedback?.phase != .readOnly, next.gpu.mW > current.gpu.mW {
             let utilization = min(1, gpu * 1000 / Double(current.gpu.mW))
             increase += utilization * Double(next.gpu.mW - current.gpu.mW) / 1000
         }
@@ -167,7 +170,8 @@ extension Regulation {
         let hasE = current.e > 0
         let gpuHeavy = (gpu ?? 0) > 5
         let cpuHeavy = (cpu ?? 1000) >= (gpu ?? 0) * 0.45
-        let needCPU = cpuHeavy || (current.gpu.index == 0 && excess > 0)
+        let gpuWritable = s.feedback?.phase != .readOnly
+        let needCPU = !gpuWritable || cpuHeavy || (current.gpu.index == 0 && excess > 0)
         let addCPU = down && !partial && needCPU && s.cpuMean != nil && s.cpuPeak != nil
         let askP = hasP || (addCPU && pMHz > Double(Steps.p[0]))
         let askE = hasE || (addCPU && eMHz > Double(Steps.e[0]))
@@ -200,7 +204,8 @@ extension Regulation {
             } else {
                 cpuUseful = next.p > current.p || next.e > current.e
             }
-            guard (cpuUseful && !pendingCPU) || c.effectiveGPUChange(from: current.gpu, to: next.gpu, measuredW: s.gpu) else {
+            let gpuUseful = gpuWritable && c.effectiveGPUChange(from: current.gpu, to: next.gpu, measuredW: s.gpu)
+            guard (cpuUseful && !pendingCPU) || gpuUseful else {
                 continue
             }
             if !down {

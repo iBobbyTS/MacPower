@@ -48,21 +48,30 @@ final class Monitor: ObservableObject {
     @Published private(set) var stale = false
     @Published private(set) var modes: PowerModes?
     private(set) var history = RollingWindow()
-    // config 是可持久化的草稿。运行中的策略、读回与保护只使用执行端的不可变快照。
+    // config 是可持久化的草稿。运行中只读取已应用的快照，原地更新只替换目标。
     private(set) var session: SessionDriver?
     @Published private(set) var recovery: AutomaticRecovery?
     private var localReturn: Advice.Recovery?
+    // Only an explicit application arms this intent. Never resume from the editable draft.
+    private var automaticIntent: Settings?
     @Published private var waitingForStock: Double?
-    private var retries = 0
+    private var cadence = RecoveryCadence()
     var liveConfig: Settings { session?.config ?? recovery?.config ?? replacement ?? config }
     @Published private var replacement: Settings?
     private var returnedAt: Double?
     var replacing: Bool { replacement != nil }
     var editingLocked: Bool { stopping || configIssue != nil || replacing || recovery != nil || waitingForStock != nil }
+    var yieldReason: String? { recovery?.obstacle ?? status.systemReason }
     var effectiveText: String {
         if pending { return "归还待核对" }
         if waitingForStock != nil { return "正在核对归还…" }
-        if let recovery { return recovery.powerStandby ? "系统低电量 · 待命" : "系统控制 · 等待安全恢复" }
+        if let recovery {
+            if recovery.powerStandby { return "系统低电量 · 待命" }
+            if recovery.waitingForFactory { return "系统控制 · 等待原厂解除限制" }
+            if recovery.waitingForReadings { return "系统控制 · 等待完整读数" }
+            if recovery.rateLimited { return "系统控制 · 等待重试间隔" }
+            return "系统控制 · 等待安全恢复"
+        }
         if stopping { return session == nil ? "等待新读数…" : "正在归还…" }
         guard let session else { return "系统控制" }
         if session.waitingForAuthorization { return "等待后台服务…" }
@@ -70,10 +79,16 @@ final class Monitor: ObservableObject {
         if session.config.mode == .manual && sample?.waitingForTemperature == true && session.lastRequest == .stock {
             return "已应用 · 等待完整测温"
         }
+        if let request = session.lastRequest, request.gpu != .stock, let sample,
+           let reply = sample.feedback, reply.cap == request.gpu, request.p == 0, request.e == 0 {
+            if reply.phase == .readOnly { return "GPU 由系统控制 · 仅观察" }
+            if reply.phase == .factory { return "GPU 原厂目标更低或相同" }
+            if !sample.holdsGPU(request.gpu) { return "正在跟随 GPU 预算…" }
+        }
         if session.config.actuator == .domains, let request = session.lastRequest,
            (request.p != 0 || request.e != 0), sample?.matches(request) != true {
             if let sample, sample.cpuPending(request) {
-                return request.gpu == .stock ? "CPU 尚未接管" : "仅 GPU " + request.gpu.name + " · CPU 尚未接管"
+                return sample.holdsGPU(request.gpu) ? "仅 GPU " + request.gpu.name + " · CPU 尚未接管" : "CPU 尚未接管"
             }
             return "正在核对 CPU 状态…"
         }
@@ -115,7 +130,9 @@ final class Monitor: ObservableObject {
     private var saveItem: DispatchWorkItem?
     private var timer: DispatchSourceTimer?
     private var watchdog: Timer?
-    private var awake = true
+    enum Suspension: String { case sleep = "休眠", inactive = "用户会话切换", shutdown = "关机" }
+    private var suspensions = Set<Suspension>()
+    private var awake: Bool { suspensions.isEmpty }
     private var generation = 0
     private var termination: (() -> Void)?
     private var activity: NSObjectProtocol?
@@ -186,15 +203,26 @@ final class Monitor: ObservableObject {
         }
     }
 
-    func suspend(_ why: String) {
+    func suspend(_ cause: Suspension) {
         generation += 1
-        awake = false
+        suspensions.insert(cause)
         timer?.cancel()
         timer = nil
         watchdog?.invalidate()
         watchdog = nil
         status.release()
-        stop(why)
+        // Only keep a dormant intent. No live connection or cooling receipt survives sleep.
+        if cause != .shutdown, running, (recovery?.powerStandby == true || automaticIntent != nil),
+           !replacing, issue == nil, configIssue == nil {
+            if session != nil {
+                interruptControl(cause.rawValue)
+            } else {
+                recovery?.interrupted()
+                log(cause.rawValue + "，保留待命设置")
+            }
+        } else {
+            stop(cause.rawValue)
+        }
         history = RollingWindow()
         sample = nil
         dryRun = nil
@@ -203,10 +231,14 @@ final class Monitor: ObservableObject {
         menuChanged?()
     }
 
-    func resume() {
-        guard !awake else { return }
-        awake = true
-        log("重新订阅传感器，旧会话不会重启。")
+    func resume(_ cause: Suspension, at time: Double = continuousTime()) {
+        guard cause != .shutdown, suspensions.remove(cause) != nil, awake else { return }
+        if let gate = recovery, session == nil {
+            recovery = AutomaticRecovery(config: gate.config, returnedAt: time, powerStandby: gate.powerStandby, cadence: cadence)
+            log("重新订阅传感器，等待复核")
+        } else {
+            log("重新订阅传感器，旧会话不会重启。")
+        }
         startReading()
     }
 
@@ -219,16 +251,33 @@ final class Monitor: ObservableObject {
                 dryRun = nil
                 advice = nil
                 log("传感器采样超时，历史已清空。")
-                systemYield("采样超时")
+                interruptControl("采样超时")
                 menuChanged?()
             }
         }
     }
 
-    func receive(_ s: Sample) {
+    func receive(_ reading: Sample) {
+        guard awake else { return }
+        var s = reading
         if !preview && !s.isFresh(at: continuousTime(), liveConfig) {
-            systemYield("样本送达时已过期")
+            interruptControl("样本送达时已过期")
             return
+        }
+        if let session, !stopping {
+            do {
+                s.feedback = try session.feedback(at: preview ? s.time : continuousTime())
+                s.expectsFeedback = session.requiresFeedback
+            } catch let interruption as SessionInterruption {
+                interruptControl(interruption.localizedDescription)
+                return
+            } catch is DomainPeerEnded {
+                peerEnded()
+                return
+            } catch {
+                systemYield(error.localizedDescription)
+                return
+            }
         }
         if lastSource != s.source || lastLow != s.lowPower {
             if lastSource != nil { refreshModes() }
@@ -242,7 +291,8 @@ final class Monitor: ObservableObject {
         if !preview {
             let gpuPeak = s.gpuVisiblePeak.map { String(format: "%.2f", $0) } ?? "-"
             let upper = s.gpuMeanUpper.map { String(format: "%.4f", $0) } ?? "-"
-            diskLog.write(s.diagnosticLine + " status=" + status.label
+            let stage = recovery != nil ? "observing" : (stopping ? "returning" : (running ? "active" : "off"))
+            diskLog.write(s.diagnosticLine + " status=" + status.label + " recovery=" + stage
                 + " gpuGap=\(s.waitingForGPU) gpuVisiblePeak=\(gpuPeak) gpuMeanUpper=\(upper)")
         }
         lastGPU = s.gpuTarget
@@ -255,32 +305,40 @@ final class Monitor: ObservableObject {
         defer { menuChanged?() }
         if let live = session as? ObservingSession, live.supportsObservation, !stopping,
            !pollReturn(live, sample: s) { return }
-        if var gate = recovery {
-            let action = gate.update(s, at: preview ? s.time : continuousTime())
+        if !stopping, var gate = recovery {
+            let action = gate.update(s, at: preview ? s.time : continuousTime(),
+                                     helperGPU: gate.config.actuator == .gpu && !preview && HelperService.canFollowGPU)
             switch action {
             case .wait:
+                if gate.obstacle != recovery?.obstacle, let reason = gate.obstacle { log("暂停恢复 · " + reason) }
                 recovery = gate
                 if gate.receipt != nil { sendObservation(s) }
-            case .cancel(let reason): systemYield(reason)
+            case .disconnect(let reason): interruptControl(reason)
+            case .cancel(let reason):
+                status.acknowledge()
+                systemYield(reason)
             case .resume:
                 recovery = nil
                 if gate.powerStandby {
                     log("系统低电量模式结束，已复核原值，继续原设置")
                 } else {
-                    retries += 1
-                    log("已持续冷却并核对原值，恢复自动调节 \(retries)/\(gate.config[.retryLimit])")
+                    if gate.receipt == nil { cadence.resumed(at: s.time, config: gate.config) }
+                    log(gate.reducingHeat ? "均温持续高于目标，已核对归还及硬保护，重新预检降温" : "已持续冷却并核对原值，恢复自动调节")
                 }
-                if let receipt = gate.receipt {
+                if var receipt = gate.receipt {
+                    receipt.cooling = gate.reducingHeat
                     // This frame only acknowledges the handback. Subsequent samples
                     // start a new window, then the worker repeats its full preflight.
                     guard sendObservation(s, resume: receipt) else { return }
                     status = ControlStatus()
                     advice = nil
-                    controller = Governor(gate.config, initial: s)
+                    controller = Governor(gate.config, initial: s, waitForCPU: gate.cpuPending,
+                                          confirmedHot: gate.reducingHeat)
                 } else {
                     running = false
-                    begin(gate.config)
+                    begin(gate.config, waitForCPU: gate.cpuPending, restarting: gate)
                 }
+                if gate.cpuPending { log("GPU 已允许调节，CPU 仍需完整测温并重新预检") }
             }
             return
         }
@@ -339,17 +397,31 @@ final class Monitor: ObservableObject {
         if stale || !awake { return "采样已超时" }
         guard let sample else { return "等待读数" }
         if candidate.actuator == .system && modes == nil { return "系统电源模式读数不可用" }
-        return Protection(candidate, sample).startProblem(
+        return Protection(candidate, sample, helperGPU: candidate.actuator == .gpu && !preview && HelperService.canFollowGPU).startProblem(
             now: preview ? sample.time : continuousTime(), allowStandby: true)
     }
 
     func applyDraft() {
         guard page == .home, canApply else { return }
-        retries = 0
+        if let session, var current = controller, current.retarget(config) {
+            controller = current
+            session.updateGoals(from: current)
+            if automaticIntent != nil { automaticIntent = current.config }
+            // Do not send a second frame with the same sample timestamp.
+            // The next heartbeat evaluates the new goals without releasing hardware.
+            lastLog = nil
+            notice = nil
+            logSettings(current.config)
+            log("原地更新自动目标 · " + current.config.controlSummary)
+            menuChanged?()
+            return
+        }
+        cadence = RecoveryCadence()
         if session != nil {
             if config.returnsToSystem {
                 stop()
             } else {
+                automaticIntent = nil
                 replacement = config
                 closeSession("替换当前设置")
             }
@@ -358,19 +430,28 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func begin(_ config: Settings, continuing previous: Governor? = nil) {
+    private func begin(_ config: Settings, continuing previous: Governor? = nil, waitForCPU: Bool = false, restarting: AutomaticRecovery? = nil) {
         guard !running, !stopping, let sample else { return }
         if let reason = problem(for: config) {
+            if automaticIntent != nil, !pending, configIssue == nil, awake, let gate = restarting {
+                var waiting = gate
+                waiting.interrupted(reason)
+                recovery = waiting
+                running = true
+                log("重新预检未通过 · " + reason)
+                return
+            }
             issue = reason
             notice = nil
             if previous != nil { status.markYield(reason, confirmed: true) }
             log("未应用 · " + reason)
             return
         }
-        if case .lowPower? = Protection(config, sample).event(starting: true) {
+        if case .lowPower? = Protection(config, sample, helperGPU: config.actuator == .gpu && !preview && HelperService.canFollowGPU).event(starting: true) {
             status = ControlStatus()
             status.markYield("系统低电量模式，保留设置待命", confirmed: true)
             running = true
+            automaticIntent = config.automaticReentry ? config : nil
             recovery = AutomaticRecovery(config: config, returnedAt: sample.time, powerStandby: true)
             issue = nil
             notice = nil
@@ -383,7 +464,7 @@ final class Monitor: ObservableObject {
         }
         if preview {
             if let previewDriver {
-                activate(previewDriver(config, complete), sample: sample, original: nil, continuing: previous)
+                activate(previewDriver(config, complete), sample: sample, original: nil, continuing: previous, waitForCPU: waitForCPU, confirmedHot: restarting?.reducingHeat == true)
             }
             return
         }
@@ -403,10 +484,19 @@ final class Monitor: ObservableObject {
             marked = true
             let control = try ControlSession(
                 settings: config, sample: sample, gpuExecutable: executable, parent: folder, completion: complete)
-            activate(control, sample: sample, original: current, continuing: previous)
+            activate(control, sample: sample, original: current, continuing: previous, waitForCPU: waitForCPU, confirmedHot: restarting?.reducingHeat == true)
         } catch {
             if marked { try? store.clear() }
             pending = store.pending
+            if error is SessionInterruption, !pending, automaticIntent != nil, var waiting = restarting {
+                waiting.interrupted(error.localizedDescription)
+                recovery = waiting
+                running = true
+                log("重新预检中断 · " + error.localizedDescription)
+                return
+            }
+            automaticIntent = nil
+            status.acknowledge()
             issue = error.localizedDescription
             log("未启动 · " + error.localizedDescription)
         }
@@ -414,10 +504,11 @@ final class Monitor: ObservableObject {
     }
 
     private func activate(
-        _ control: SessionDriver, sample: Sample, original: PowerModes?, continuing previous: Governor?
+        _ control: SessionDriver, sample: Sample, original: PowerModes?, continuing previous: Governor?, waitForCPU: Bool, confirmedHot: Bool
     ) {
         status = ControlStatus()
         session = control
+        automaticIntent = control.config.automaticReentry ? control.config : nil
         if !preview {
             activity = ProcessInfo.processInfo.beginActivity(
                 options: .userInitiatedAllowingIdleSystemSleep, reason: "维持用户发起的调节与归还检查")
@@ -431,16 +522,16 @@ final class Monitor: ObservableObject {
             stop("授权前电源模式发生变化")
             return
         }
-        controller = Governor(control.config, initial: sample, continuing: previous)
-        if !preview, let data = try? JSONEncoder().encode(control.config) {
-            diskLog.write("settings " + String(decoding: data, as: UTF8.self))
-        }
+        controller = Governor(control.config, initial: sample, continuing: previous, waitForCPU: waitForCPU, confirmedHot: confirmedHot)
+        logSettings(control.config)
         log("应用 \(control.config.mode.title) · \(control.config.controlSummary)")
         if let next = controller?.update(sample) { apply(next, sample: sample, to: control) }
     }
 
-    private func canRetry(_ config: Settings) -> Bool {
-        config.automaticReentry && retries < config[.retryLimit]
+    private func logSettings(_ applied: Settings) {
+        if !preview, let data = try? JSONEncoder().encode(applied) {
+            diskLog.write("settings " + String(decoding: data, as: UTF8.self))
+        }
     }
 
     // A root-side CPU protection may arrive before the next application sample.
@@ -450,22 +541,28 @@ final class Monitor: ObservableObject {
         do {
             if let receipt = try live.receiveStock() {
                 let requested = waitingForStock.map { receipt.time >= $0 } ?? false
-                guard recovery == nil, canRetry(live.config), !replacing,
+                guard recovery == nil, live.config.automaticReentry, !replacing,
                       receipt.time <= now, now - receipt.time <= Double(live.config[.maxGap]),
                       receipt.reason != .requested || requested else {
-                    systemYield("归还回执不匹配或重试次数已用完")
+                    systemYield("归还回执不匹配")
                     return false
                 }
                 waitingForStock = nil
                 controller = nil
                 advice = nil
-                let reason = receipt.reason == .cpuCoverage ? "CPU 测温暂时停报" : "执行端已归还三域"
+                let reason: String
+                switch receipt.reason {
+                case .cpuCoverage: reason = "CPU 测温暂时停报"
+                case .factoryLimit: reason = "原厂限制介入，已归还三域"
+                case .cpuHot: reason = "CPU 达到跟随保护温度"
+                case .requested: reason = "执行端已归还三域"
+                }
                 status.markYield(reason, confirmed: true)
-                recovery = AutomaticRecovery(config: live.config, returnedAt: receipt.time, receipt: receipt)
-                log("归还核对通过，保留被动跟踪，等待完整读数与持续冷却")
+                recovery = AutomaticRecovery(config: live.config, returnedAt: receipt.time, receipt: receipt, cadence: cadence)
+                log("归还核对通过，保留被动跟踪，等待安全恢复条件")
             } else if let since = waitingForStock {
                 guard now - since < Double(live.config[.maxGap]) else {
-                    systemYield("未及时收到执行端归还回执")
+                    interruptControl("未及时收到执行端归还回执")
                     return false
                 }
                 sendObservation(s)
@@ -491,22 +588,35 @@ final class Monitor: ObservableObject {
                 diskLog.write("feedback t=\(s.time) scope=\(live.config.powerScope.rawValue) sent=0,0,\(GPUCap.stock.mW) budgetW=- waitingGPU=false missing=false state=\(label)")
             }
             return true
+        } catch is DomainPeerEnded {
+            peerEnded()
+            return false
         } catch {
             systemYield(error.localizedDescription)
             return false
         }
     }
 
+    private func peerEnded() {
+        // A worker may close first, including on a verified timeout (48 or 80).
+        // A close is neither permission to restart nor a user cancellation.
+        closeSession("执行端连接结束")
+    }
+
     private func apply(_ next: Advice, sample s: Sample, to control: SessionDriver) {
         advice = next
         if next.stop {
-            if let cause = next.recovery, cause != .lowPower, canRetry(control.config),
+            if let cause = next.recovery, cause != .lowPower, cause != .pressure, cause != .restart, control.config.automaticReentry,
                let live = control as? ObservingSession, live.supportsObservation {
                 waitingForStock = s.time
                 controller = nil
                 status.markYield(next.reason, confirmed: true)
                 log(next.reason + "，正在核对归还")
                 sendObservation(s)
+                return
+            }
+            if next.recovery == .restart {
+                interruptControl(next.reason)
                 return
             }
             if next.recovery != nil {
@@ -533,6 +643,10 @@ final class Monitor: ObservableObject {
                 log(text)
                 lastLog = text
             }
+        } catch is DomainPeerEnded {
+            peerEnded()
+        } catch let interruption as SessionInterruption {
+            interruptControl(interruption.localizedDescription)
         } catch {
             issue = error.localizedDescription
             stop(error.localizedDescription)
@@ -542,12 +656,42 @@ final class Monitor: ObservableObject {
     func platformEvent(_ event: Protection.Event) {
         guard running else { return }
         let reason = event.description(liveConfig)
+        if case .pressure = event, liveConfig.automaticReentry {
+            if recovery != nil {
+                recovery?.interrupted()
+                return
+            }
+            guard !stopping && !replacing && waitingForStock == nil else { return }
+            localReturn = .pressure
+            status.markYield(reason, confirmed: true)
+            closeSession(reason)
+            return
+        }
         if case .lowPower = event {
             if recovery != nil || stopping { return }
             localReturn = .lowPower
             status.markYield(reason, confirmed: true)
             closeSession(reason)
         } else { systemYield(reason) }
+    }
+
+    // Keep only the applied policy. A stale observation cannot authorize a new session.
+    private func interruptControl(_ reason: String) {
+        guard running else { return }
+        guard automaticIntent != nil || recovery?.powerStandby == true else {
+            systemYield(reason)
+            return
+        }
+        if session == nil {
+            recovery?.interrupted(reason)
+            return
+        }
+        guard !stopping else { return }
+        recovery = nil
+        waitingForStock = nil
+        localReturn = .restart
+        status.markYield(reason, confirmed: true)
+        closeSession(reason)
     }
 
     func systemYield(_ reason: String) {
@@ -565,6 +709,7 @@ final class Monitor: ObservableObject {
     }
 
     func stop(_ reason: String = "手动停止") {
+        automaticIntent = nil
         replacement = nil
         returnedAt = nil
         localReturn = nil
@@ -599,19 +744,19 @@ final class Monitor: ObservableObject {
 
     private func finish(_ result: Outcome) {
         let endedConfig = session?.config
-        let lostObservation = waitingForStock != nil || recovery?.receipt != nil
         waitingForStock = nil
         recovery = nil
-        let mayContinue = (!stopping || localReturn != nil) && !replacing
-            && termination == nil && awake && !stale && configIssue == nil && issue == nil
+        let mayContinue = !replacing && termination == nil && configIssue == nil && issue == nil
         // Helper 可能比菜单先观察到电量切换。只有明确的低电量证据和已核对的归还才允许待命。
         let observedLow = localReturn == .lowPower || sample?.lowPower == true
             || (!preview && ProcessInfo.processInfo.isLowPowerModeEnabled)
         let factoryExit = (result.actuator == .domains && result.domainResult?.first == 16 && result.status == 16)
             || (result.actuator == .gpu && result.status == 16 && result.trace.contains("system_yield "))
-        let waitForPower = mayContinue && observedLow && result.returned
+        let waitForPower = mayContinue && (automaticIntent != nil || (!stopping || localReturn == .lowPower) && awake && !stale) && observedLow && result.returned
             && ((localReturn == .lowPower && result.verified) || (factoryExit && (localReturn == nil || localReturn == .lowPower)))
-        let mayRetry = mayContinue && !lostObservation && localReturn != .lowPower
+        // A watchdog return destroys the old subscription. A verified final
+        // receipt may start a fresh cooldown, never reuse old observation time.
+        let mayRetry = mayContinue && automaticIntent != nil
             && AutomaticRecovery.eligible(result, localEvent: localReturn != nil)
         localReturn = nil
         session?.close()
@@ -620,8 +765,8 @@ final class Monitor: ObservableObject {
             self.activity = nil
         }
         if !preview, let end = result.domainResult { diskLog.write("domain_end " + String(describing: end)) }
-        if let result = result.domainResult, [16, 41, 42, 43, 46, 47, 80, 81].contains(result[0]), result[1] == 1 {
-            status.markYield(result[0] == 16 ? "原厂限制介入" : "跟随保护已触发", confirmed: true)
+        if let end = result.domainResult, end[0] != 0, end[1] == 1 {
+            status.markYield(result.explanation, confirmed: true)
         } else if result.actuator == .domains && !result.returned {
             status.markYield("归还待核对", confirmed: true)
         }
@@ -646,8 +791,7 @@ final class Monitor: ObservableObject {
             issue = result.explanation + (result.returned ? "，原值已核对" : "")
         }
         pending = store.pending
-        if !pending, let endedConfig, let sample,
-           waitForPower || (mayRetry && canRetry(endedConfig)) {
+        if !pending, let endedConfig = automaticIntent ?? endedConfig, waitForPower || mayRetry {
             controller = nil
             stopping = false
             issue = nil
@@ -655,15 +799,21 @@ final class Monitor: ObservableObject {
             if waitForPower { status.acknowledge() }
             status.markYield(waitForPower ? "系统低电量模式，保留设置待命" : result.explanation, confirmed: true)
             recovery = AutomaticRecovery(config: endedConfig,
-                                         returnedAt: preview ? sample.time : continuousTime(),
-                                         powerStandby: waitForPower)
-            log(waitForPower ? "低电量待命，已核对归还" : "归还核对通过，仅监测，等待完整读数与持续冷却")
+                                         returnedAt: preview ? (sample?.time ?? 0) : continuousTime(),
+                                         powerStandby: waitForPower, cadence: cadence)
+            log(waitForPower ? "低电量待命，已核对归还" : "归还核对通过，仅监测，等待安全恢复条件")
         } else if replacing && result.verified && !pending && issue == nil && status.systemReason == nil && awake && !stale
             && termination == nil
         {
             returnedAt = preview ? sample?.time : continuousTime()
             notice = nil
         } else {
+            if automaticIntent != nil, let reason = issue {
+                log("自动恢复已停止 · " + reason)
+                status.acknowledge()
+                status.markYield(reason, confirmed: true)
+            }
+            automaticIntent = nil
             replacement = nil
             returnedAt = nil
             controller = nil

@@ -74,7 +74,8 @@ extension Sample {
         }
         let fixed = [p0Fixed, p1Fixed, eFixed, gpuTarget].map { $0.map(String.init) ?? "-" }.joined(separator: ",")
         return "sample t=\(time) source=\(source ?? "-") adapter=\(adapter ?? -1) thermal=\(thermal ?? -1)"
-            + " warning=\(warning) hold=\(clusterHold ?? -1) requests=\(fixed)"
+            + " warning=\(warning) cpuLimited=\(cpuLimited) lowPower=\(lowPower.map(String.init) ?? "-")"
+            + " hold=\(clusterHold ?? -1) requests=\(fixed)"
             + " MHz=\(values([p0.mhz,p1.mhz,e.mhz])) W=\(values([cpu,gpu,package,system]))"
             + " C=\(values([cpuMean,cpuPeak,gpuMean,gpuPeak,batteryMax])) rpm=\(values([fan0,fan1]))"
             + " probes=\(validCPU ?? -1),\(validGPU ?? -1) readMS=\(values([readMS]))"

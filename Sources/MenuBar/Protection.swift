@@ -8,22 +8,26 @@ struct Protection {
     let settings: Settings
     let sample: Sample
     let plan: ActivePolicy
+    private let followsGPU: Bool
 
-    init(_ settings: Settings, _ sample: Sample) {
+    init(_ settings: Settings, _ sample: Sample, helperGPU: Bool = false) {
         self.settings = settings
         self.sample = sample
         self.plan = ActivePolicy(settings, sample)
+        followsGPU = settings.actuator == .domains || (helperGPU && settings.actuator == .gpu)
     }
 
     enum Event {
         case blocked(String)
+        case unavailable(String)
         case danger(String)
+        case pressure(String)
         case heat(Rule)
         case lowPower
 
         func description(_ settings: Settings) -> String {
             switch self {
-            case .blocked(let message), .danger(let message): return message
+            case .unavailable(let message), .blocked(let message), .danger(let message), .pressure(let message): return message
             case .lowPower: return "系统低电量模式，保留设置待命"
             case .heat(let key): return "\(key.field.name)达到 \(settings[key].display) °C"
             }
@@ -32,8 +36,7 @@ struct Protection {
 
     // 采样与原生通知共用同一个判据。仅原厂整机执行器可能自己请求低电量。
     static func systemLimit(thermal: Int, warning: Bool, lowPower: Bool, allowLowPower: Bool) -> Event? {
-        if thermal > 0 { return .danger("系统热压力升高") }
-        if warning { return .danger("系统正在限制 CPU 性能") }
+        if thermal > 0 || warning { return .pressure("系统热压力升高") }
         if lowPower && !allowLowPower { return .lowPower }
         return nil
     }
@@ -47,30 +50,30 @@ struct Protection {
     /// 启动、运行、恢复都执行。没有启用的可选测量不作为门禁。
     func event(starting: Bool) -> Event? {
         let c = settings, s = sample
-        guard s.supported else { return .blocked("暂时无法获取调节所需的读数") }
-        guard s.source == "AC" || s.source == "battery" else { return .blocked("供电来源未知") }
-        guard s.batteryPresent == true, !s.batteryFault else { return .blocked("电池状态异常或未知") }
+        guard s.supported else { return .unavailable("暂时无法获取调节所需的读数") }
+        guard s.source == "AC" || s.source == "battery" else { return .unavailable("供电来源未知") }
+        if s.batteryFault { return .blocked("电池状态异常") }
+        guard s.batteryPresent == true else { return .unavailable("电池状态未知") }
         guard let state = s.thermal, (0...3).contains(state), let low = s.lowPower else {
-            return .blocked("电源或热状态缺失")
+            return .unavailable("电源或热状态缺失")
         }
         let system = Self.systemLimit(thermal: state, warning: s.warning, lowPower: low,
                                       allowLowPower: c.actuator == .system && !starting)
-        if case .danger = system { return system }
         if (starting || c.actuator != .domains) && s.fixedConflict {
-            return .blocked("CPU 固定请求非零或 P 簇读回缺失")
+            return s.hasCPURequest ? .blocked("CPU 固定请求非零") : .unavailable("P 簇读回缺失")
         }
-        guard !c.lidGuard || s.lidClosed == false else { return .blocked("合盖或开盖状态未知") }
-        guard let target = s.gpuTarget, s.gpuMax == Int(MPGPUBase) else { return .blocked("GPU 读回不完整") }
+        guard !c.lidGuard || s.lidClosed == false else { return .unavailable("合盖或开盖状态未知") }
+        guard let target = s.gpuTarget, target > 0, s.gpuMax == Int(MPGPUBase) else { return .unavailable("GPU 读回不完整") }
         if !low && (starting || c.actuator != .system) && !s.gpuAvailable {
-            return .blocked("原厂 GPU 预算或性能限制已变化")
+            return .unavailable("原厂 GPU 预算或性能限制已变化")
         }
-        if (starting || c.actuator == .system) && target != Int(MPGPUBase) {
-            return .blocked("已有其他 GPU 目标，不接管")
+        if !followsGPU && (starting || c.actuator == .system) && target != Int(MPGPUBase) {
+            return .blocked(c.actuator == .gpu ? "跟随 GPU 动态预算需启用后台服务" : "GPU 目标已变化，暂不切换模式")
         }
         if c.mode == .automatic && c.activeTargets.isEmpty { return .blocked("请至少勾选一个自动调整条件") }
         if c.mode == .manual && c.manual == .stock { return .blocked("请至少选择一个非原厂档位") }
         if c.actuator == .domains && ((s.p0Fixed == nil && !s.p0Unpublished)
-            || (s.p1Fixed == nil && !s.p1Unpublished)) { return .blocked("P 核请求读回缺失") }
+            || (s.p1Fixed == nil && !s.p1Unpublished)) { return .unavailable("P 核请求读回缺失") }
         if c[.batterySpread].enabled, let spread = s.batterySpread, spread >= c[.batterySpread].amount {
             return .danger("电池通道差异过大")
         }
@@ -82,7 +85,11 @@ struct Protection {
             return .danger("均温偏高且风扇转速偏低，检查通风")
         }
         if let key = temperatureLimit() { return .heat(key) }
-        return system
+        if let system { return system }
+        if s.cpuLimited && c.actuator != .gpu {
+            return .pressure("系统正在限制 CPU 性能")
+        }
+        return nil
     }
 
     func temperatureLimit(margin: Double = 0) -> Rule? {
@@ -99,14 +106,38 @@ struct Protection {
         }
     }
 
-    func missing(allowKnownGPU: Bool = false) -> String? {
+    // A known idle CPU bank is sufficient only for a GPU down-cap. Use the
+    // largest visible value as an extra veto, never as an estimated CPU mean.
+    var coolingGPU: Double? {
+        guard sample.validGPU == 44, sample.gpuPeak != nil, let mean = sample.gpuMean,
+              !draining, missing() == nil,
+              temperatureLimit(margin: Double(settings[.handbackGap])) == nil else { return nil }
+        return mean
+    }
+
+    var coolingCPU: Double? {
+        guard sample.validCPU == 112, sample.cpuPeak != nil else { return nil }
+        return sample.cpuMean
+    }
+
+    var visibleCPUForGPU: Double? {
+        if coolingCPU != nil { return sample.cpuPeak }
+        guard sample.waitingForCPU, (sample.trustedCount ?? 0) > 0, let peak = sample.visiblePeak else { return nil }
+        let mean = settings[.cpuMean]
+        if mean.enabled && peak >= mean.amount - Double(settings[.handbackGap]) { return nil }
+        if settings[.fanHot].enabled, peak >= settings[.fanHot].amount,
+           min(sample.fan0 ?? 0, sample.fan1 ?? 0) < Double(settings[.fanMin]) { return nil }
+        return peak
+    }
+
+    func missing(excludingGPUHeat: Bool = false) -> String? {
         let s = sample, c = settings
         if plan.requiresPower && s.processorWatts == nil { return "CPU 或 GPU 功率" }
         var fields = plan.targets + Self.temperatures + [.battery, .batterySpread, .fanHot]
         if s.source == "AC" { fields.append(.drain) }
         for key in fields where c[key].enabled && s.measurement(key,c) == nil {
             if partialCPU && [.temperature, .cpuPeak, .cpuMean, .fanHot].contains(key) { continue }
-            if allowKnownGPU && s.waitingForGPU && [.gpuMean, .gpuPeak, .temperature, .fanHot].contains(key) {
+            if excludingGPUHeat && [.gpuMean, .gpuPeak, .temperature, .fanHot].contains(key) {
                 continue
             }
             return c.label(key)
@@ -166,6 +197,28 @@ struct Protection {
                min(s.fan0 ?? 0, s.fan1 ?? 0) < Double(settings[.fanMin]) { return false }
         }
         return true
+    }
+}
+
+// Any missing observation restarts the window. Neither repeated SMC frames
+// nor the time spent waiting for a sensor may count as evidence of cooling.
+struct CoolingWindow {
+    private var first: (time: Double, cpu: Double, gpu: Double)?
+    private var cpuChanged = false
+    private var gpuChanged = false
+
+    mutating func update(_ p: Protection, gpuOnly: Bool = false) -> Bool {
+        guard let gpu = p.coolingGPU, let cpu = gpuOnly ? p.visibleCPUForGPU : p.coolingCPU else {
+            self = CoolingWindow()
+            return false
+        }
+        guard let first else {
+            first = (p.sample.time, cpu, gpu)
+            return false
+        }
+        cpuChanged = cpuChanged || cpu != first.cpu
+        gpuChanged = gpuChanged || gpu != first.gpu
+        return cpuChanged && gpuChanged && p.sample.time - first.time >= Double(p.settings[.recoveryDelay])
     }
 }
 

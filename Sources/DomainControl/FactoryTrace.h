@@ -3,6 +3,7 @@
 #include <stdatomic.h>
 #include <mach/mach_time.h>
 #include <dlfcn.h>
+#include "GPUTrace.h"
 
 // Private event layout verified on Mac16,5 / 26A434 only.
 // Store event time and index together so the control loop cannot mix two events.
@@ -11,6 +12,12 @@ static _Atomic uint64_t selected[3];
 enum { topologyUnknown = 8 };
 static atomic_uint online = topologyUnknown;
 static atomic_bool armed, invalid, restriction, finished;
+// Diagnostic flag only. Each cluster is bounded by its own events.
+// A new unrestricted decision must come from the same stream and cluster.
+static _Atomic uint64_t limitedAt[6], clearAt[6], ceilings[6];
+static atomic_uint limitGeneration;
+static int gpuWake[2]={-1,-1};
+static atomic_bool gpuRequested;
 static uint64_t origin;
 static atomic_uint observedMHz[3];
 static void observed(const uint64_t *t,unsigned cluster) {
@@ -32,8 +39,27 @@ static void choice(const uint64_t *t, bool selection) {
     invalid=true;
     return;
   }
-  if (t[3]<count-1) restriction=true;
+  unsigned slot=i+(selection?0:3);
+  if (t[0]>(ceilings[slot]>>5)) ceilings[slot]=(t[0]<<5)|t[3];
+  if (t[3]<count-1) {
+    if (t[0]>limitedAt[slot]) {
+      limitedAt[slot]=t[0];
+      limitGeneration++;
+      restriction=true;
+    }
+  } else if (t[0]>clearAt[slot]) clearAt[slot]=t[0];
   if (selection && t[0]>(selected[i]>>5)) selected[i]=(t[0]<<5)|t[4];
+}
+static void refreshRestriction(void) {
+  if (!restriction || invalid || finished) return;
+  unsigned generation=limitGeneration;
+  if (!generation) return;
+  for (int i=0;i<6;i++) {
+    uint64_t at=limitedAt[i];
+    if (at && (clearAt[i]<=at || (selected[i%3]>>5)<=at)) return;
+  }
+  restriction=false;
+  if (generation!=limitGeneration) restriction=true;
 }
 static void topology(const uint64_t *t) {
   if (t[0]<origin) return;
@@ -52,6 +78,23 @@ static int cappedMHz(unsigned cluster, uint64_t event, int cap) {
   if (cluster!=2 || !mpIsClusterFrequency(cap,0) || !event || (event&31)>=MPEfficiencyCount) return -1;
   int request=mpEfficiencyMHz[event&31];
   return request<cap ? request : cap;
+}
+// Each source can only tighten the selected frequency. Never extrapolate a
+// missing decision from utilization. The existing gate checks freshness again.
+static int boundedMHz(unsigned i,uint64_t selectedEvent,int cap) {
+  int target=cappedMHz(i,selectedEvent,cap);
+  if (target<=0) return target;
+  for (unsigned slot=i;slot<6;slot+=3) {
+    uint64_t event=ceilings[slot];
+    if (!event) {
+      if (slot==i || limitedAt[slot]) return -1;
+      continue;
+    }
+    int limit=cappedMHz(i,event,cap);
+    if (limit<=0) return -1;
+    if (limit<target) target=limit;
+  }
+  return target;
 }
 static bool fresh(uint64_t event, uint64_t since, uint64_t now) {
   uint64_t time=event>>5;
@@ -77,6 +120,18 @@ static int beginTrace(void) {
   if (!session) return 3;
   single(session,0x32ff8c00,^(const uint64_t*t){choice(t,true);});
   single(session,0x328d0100,^(const uint64_t*t){choice(t,false);});
+  if (pipe(gpuWake) || fcntl(gpuWake[0],F_SETFL,O_NONBLOCK) ||
+      fcntl(gpuWake[1],F_SETFL,O_NONBLOCK)) return 4;
+  single(session,0x85920860,^(const uint64_t*t){
+    if (t[0]>=origin && t[0]<=ticks()+240) agxUpdate(t);
+  });
+  single(session,0x32850068,^(const uint64_t*t){
+    if (t[0]>=origin && t[0]<=ticks()+240 && nativeUpdate(t) && gpuRequested) {
+      // The callback never writes hardware. Multiple notifications may coalesce.
+      char byte=1;
+      (void)write(gpuWake[1],&byte,1);
+    }
+  });
   single(session,0x328d00a0,^(const uint64_t*t){topology(t);});
   single(session,0x328d00a4,^(const uint64_t*t){topology(t);});
   single(session,0x27003010,^(const uint64_t*t){observed(t,2);});

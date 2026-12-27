@@ -4,6 +4,8 @@ extension Monitor {
     var controlHint: String? {
         if running {
             if canApply && config.returnsToSystem { return "应用后将交还系统控制。" }
+            if sample?.feedback?.phase == .readOnly { return "GPU 目标来源待核对，仅观察 GPU。" }
+            if sample?.feedback?.phase == .factory { return "GPU 沿用较低的原厂目标。" }
             if let advice, advice.state == .floor || advice.state == .limited { return advice.reason }
             if advice?.awaitingCoverage == true { return "等待 GPU 测温刷新。" }
             return nil
@@ -76,7 +78,7 @@ struct Overview: View {
                 Button(model.pending ? "核对上次调节的设置…" : "修复配置文件…") {
                     model.show(model.pending ? .diagnostics : .settings)
                 }.buttonStyle(.link)
-            } else if let reason = model.status.systemReason {
+            } else if let reason = model.yieldReason {
                 Text(reason).foregroundStyle(.red)
                 Spacer()
                 if !model.running { Button("知道了") { model.acknowledgeYield() }.buttonStyle(.link) }

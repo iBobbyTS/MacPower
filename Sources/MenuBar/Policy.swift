@@ -52,7 +52,7 @@ struct Advice {
     var missing = false
     var request = DomainRequest.stock
     var budget: PowerBudget?
-    enum Recovery { case temperature, coverage, lowPower }
+    enum Recovery { case temperature, coverage, pressure, lowPower, restart }
     var recovery: Recovery?
     var awaitingCoverage = false
     func title(_ config: Settings) -> String {
@@ -79,10 +79,11 @@ extension Settings {
 }
 
 struct Governor {
-    let config: Settings
+    private(set) var config: Settings
     private var jointIndex: Int?
     private(set) var step: Int
     private var overSince: Double?
+    private var hotConfirmation: Double?
     private var coolSince: Double?
     private var drainSince: Double?
     private var missingSince: Double?
@@ -91,6 +92,7 @@ struct Governor {
     private var lastCPU: Double?
     private var desired = DomainRequest.stock
     private var ended: String?
+    private var isolatedGPU: GPUCap?
     private var awaitingGPU = false
     private var firstRecoveredGPU: Double?
     private var waitingForAck = false
@@ -99,13 +101,39 @@ struct Governor {
     private var lastChangeWasDown = false
     private var power: PowerBudget?
     private var lastFullGPU: Sample?
+    private var cpuCooling: CoolingWindow?
+    var waitingForCPUCooling: Bool { cpuCooling != nil }
     private(set) var window = RollingWindow()
 
     // 等待认证和替换策略时仅重置调节历史，持续放电计时独立于控制方式。
-    init(_ config: Settings, initial: Sample, continuing previous: Governor? = nil) {
+    init(_ config: Settings, initial: Sample, continuing previous: Governor? = nil, waitForCPU: Bool = false,
+         confirmedHot: Bool = false) {
+        hotConfirmation = confirmedHot ? initial.time : nil
         drainSince = initial.source == "AC" ? previous?.drainSince : nil
+        if config.mode == .automatic && config.actuator == .domains &&
+            (waitForCPU || previous?.waitingForCPUCooling == true) {
+            cpuCooling = CoolingWindow()
+        }
         self.config = config
         step = config.maxStep
+    }
+
+    // Only the four home-page goals are mutable during an automatic session.
+    // Keep the applied joint position, ack, sensor window and all safety timers.
+    mutating func retarget(_ draft: Settings) -> Bool {
+        guard ended == nil, config.mode == .automatic, draft.mode == .automatic,
+              draft.actuator == config.actuator, draft.actuator != .system,
+              !draft.returnsToSystem, (try? draft.validated()) != nil else { return false }
+        var updated = config
+        for key: Rule in [.temperature, .machine, .batteryMachine, .adapterMargin] {
+            updated[key] = draft[key]
+        }
+        guard updated.sameControl(as: draft) else { return false }
+        config = updated
+        power = nil
+        overSince = nil
+        coolSince = nil
+        return true
     }
 
     static func canStart(_ s: Sample, _ c: Settings, now: Double) -> String? {
@@ -134,6 +162,8 @@ struct Governor {
     }
 
     private mutating func withdraw() {
+        if isolatedGPU != nil { firstRecoveredGPU = nil }
+        isolatedGPU = nil
         desired = .stock
         jointIndex = nil
         waitingForAck = false
@@ -149,6 +179,7 @@ struct Governor {
     }
 
     mutating func update(_ s: Sample) -> Advice {
+        defer { hotConfirmation = nil }
         let previous = power
         power = nil
         var action = decide(s, previous: previous)
@@ -166,7 +197,7 @@ struct Governor {
     private mutating func decide(_ s: Sample, previous: PowerBudget?) -> Advice {
         if let ended { return halt(ended) }
         let now = s.time
-        if let t = lastTime, now <= t || now - t > Double(config[.maxGap]) { return halt("采样间断或时钟异常") }
+        if let t = lastTime, now <= t || now - t > Double(config[.maxGap]) { return release("采样间断或时钟异常", retry: .restart) }
         lastTime = now
         // 供电切换只重置跨电源的计时。读数窗口由 RollingWindow 清理。
         // 充电器标称值随时可变，同一供电来源不打断采样与调节。
@@ -181,28 +212,95 @@ struct Governor {
             let reason = event.description(config)
             switch event {
             case .blocked: return halt(reason)
-            case .danger: return release(reason)
+            case .danger, .unavailable: return release(reason, retry: .restart)
+            case .pressure: return release(reason, retry: .pressure)
             case .heat: return release(reason, retry: .temperature)
             case .lowPower: return release(reason, retry: .lowPower)
             }
         }
+        // GPU may have recovered while an idle CPU bank was unavailable.
+        // Do not allow either CPU cluster until both sensor sets have been
+        // complete, changing, and below their margins for the whole window.
+        if cpuCooling?.update(protection) == true {
+            cpuCooling = nil
+            overSince = nil
+            coolSince = nil
+        }
         if protection.draining {
             let since = drainSince ?? now
             drainSince = since
-            if now - since >= Double(config[.drainDelay]) { return release("接电时电池持续放电") }
+            if now - since >= Double(config[.drainDelay]) { return release("接电时电池持续放电", retry: .restart) }
         } else { drainSince = nil }
 
         // 已经接管的 CPU 必须始终完整测温。待命与执行端预检不等于已有写入。
         if config.actuator == .domains && s.hasCPURequest && (s.cpuMean == nil || s.cpuPeak == nil) {
-            return release("受控 CPU 测温不完整", retry: s.waitingForTemperature ? .coverage : nil)
+            // An identified idle CPU bank may leave a verified GPU goal in
+            // place. The worker can still end the session on its own checks.
+            if config.automaticReentry, s.waitingForCPU, desired.gpu != .stock,
+               s.matches(desired), protection.coolingGPU != nil, protection.visibleCPUForGPU != nil {
+                desired = DomainRequest(gpu: desired.gpu)
+                cpuCooling = CoolingWindow()
+                waitingForAck = true
+                issuedAt = now
+                overSince = nil
+                coolSince = nil
+                return Advice(state: .holding, step: step, reason: "CPU 成组停报，撤回 CPU 上限，保留 GPU 目标")
+            }
+            return release("受控 CPU 测温不完整", retry: s.waitingForCPU ? .coverage : .restart)
         }
         let plan = protection.plan
         if plan.standby != nil { withdraw() }
+        // Only a confirmed, already running CPU cap can survive an unbounded
+        // GPU reading. Relinquish AGX through its normal ownership check.
+        if config.automaticReentry, config.actuator == .domains, plan.standby == nil,
+           isolatedGPU != nil || (s.hasCPURequest && (s.gpuMean == nil || s.gpuPeak == nil)) {
+            let current = DomainRequest(p: desired.p, e: desired.e, gpu: GPUCap.allCases[step])
+            guard s.hasCPURequest, s.matches(current) else { return halt("分域保护时请求读回不符") }
+            guard s.validCPU == 112, s.cpuMean != nil, s.cpuPeak != nil,
+                  protection.missing(excludingGPUHeat: true) == nil else {
+                return release("分域保护所需读数不完整", retry: .restart)
+            }
+            coolSince = nil
+            if s.validGPU != 44 || s.gpuMean == nil || s.gpuPeak == nil {
+                // A fully blind sensor bank is not evidence of a safe package.
+                guard s.gpuVisiblePeak != nil || lastFullGPU.map({
+                    now - $0.time <= Double(min(config[.missingGrace], config[.maxGap]))
+                }) == true else { return release("GPU 测温全部中断", retry: .coverage) }
+                firstRecoveredGPU = nil
+                if isolatedGPU != nil || !protection.mayHoldGPU(after: lastFullGPU, ownership: .verified) {
+                    if isolatedGPU == nil { isolatedGPU = current.gpu }
+                    desired.gpu = .stock
+                    step = GPUCap.stock.index
+                    waitingForAck = false
+                    overSince = nil
+                    return Advice(state: .holding, step: step, reason: "GPU 测温缺失，仅归还 GPU，保留 CPU 上限", missing: true)
+                }
+            } else if let saved = isolatedGPU, let mean = s.gpuMean {
+                guard let prior = firstRecoveredGPU, prior != mean else {
+                    firstRecoveredGPU = mean
+                    return Advice(state: .holding, step: step, reason: "CPU 继续受控，等待 GPU 测温刷新", missing: true)
+                }
+                firstRecoveredGPU = nil
+                isolatedGPU = nil
+                lastFullGPU = s
+                desired.gpu = saved
+                step = saved.index
+                waitingForAck = true
+                issuedAt = now
+                lastMove = now
+                return Advice(state: .holding, step: step, reason: "GPU 测温已恢复，重新核对 GPU 上限")
+            }
+        }
+        if config.automaticReentry && !s.waitingForGPU &&
+            (s.gpuMean == nil || s.gpuPeak == nil) && protection.missing() != nil {
+            return release("GPU 测温中断，等待恢复", retry: .coverage)
+        }
         if config.mode == .automatic && config.actuator == .domains {
             if s.waitingForGPU {
-                if let field = protection.missing(allowKnownGPU: true) { return halt(field + "缺失") }
+                if let field = protection.missing(excludingGPUHeat: true) { return release(field + "缺失", retry: .restart) }
                 let held = DomainRequest(p: desired.p, e: desired.e, gpu: GPUCap.allCases[step])
-                if plan.standby == nil && (s.hasCPURequest || s.gpuTarget != GPUCap.stock.mW) {
+                if plan.standby == nil && (s.hasCPURequest || held.gpu != .stock ||
+                    (!s.expectsFeedback && s.gpuTarget != GPUCap.stock.mW)) {
                     coolSince = nil
                     let ownership = protection.gpuOwnership(held, awaitingCPU: waitingForAck)
                     guard ownership != .unconfirmed else {
@@ -230,9 +328,13 @@ struct Governor {
                 // 温度无效不会使同期能量增量失效。温度窗口仍保留缺口，
                 // 已核对原值且 GPU 均温刷新后才能使用各自连续、有效的读数。
             } else if awaitingGPU {
-                guard protection.missing() == nil, s.matches(.stock), s.clusterHold == 0,
-                      s.validGPU == 44, let mean = s.gpuMean, s.gpuPeak != nil else {
-                    return halt("未能核对原值或完整测温")
+                if s.expectsFeedback && s.feedback == nil {
+                    withdraw()
+                    return Advice(state: .holding, step: step, reason: "等待执行端确认", awaitingCoverage: true)
+                }
+                guard s.matches(.stock), s.clusterHold == 0 else { return halt("未能核对原值") }
+                guard protection.missing() == nil, s.validGPU == 44, let mean = s.gpuMean, s.gpuPeak != nil else {
+                    return release("测温不完整", retry: .restart)
                 }
                 if let first = firstRecoveredGPU { awaitingGPU = first == mean }
                 else { firstRecoveredGPU = mean }
@@ -248,7 +350,12 @@ struct Governor {
             missingSince = since
             overSince = nil
             coolSince = nil
-            if now - since >= Double(config[.missingGrace]) { return halt(field + "持续缺失") }
+            if now - since >= Double(config[.missingGrace]) {
+                if config.automaticReentry && s.waitingForGPU {
+                    return release("GPU 测温超时", retry: .coverage)
+                }
+                return release(field + "持续缺失", retry: .restart)
+            }
             return Advice(state: .holding, step: step, reason: field + "缺失，暂不调节", missing: true)
         }
         missingSince = nil
@@ -260,22 +367,27 @@ struct Governor {
             // Keep heartbeat and existing budgets. No new CPU request from
             // a partial temperature sample, even when a manual cap is set.
             if (config.mode == .manual && config.actuator == .domains)
-                || (config.mode == .automatic && config.actuator != .domains && !s.canOnlyLower(config))
+                || (config.mode == .automatic && config.actuator == .system && !s.canOnlyLower(config))
                 || desired.p != 0 || desired.e != 0 {
                 overSince = nil
                 return Advice(state: .holding, step: step, reason: "等待完整测温")
             }
         }
         if config.actuator == .domains && s.canOnlyLower(config) && (desired.p != 0 || desired.e != 0) {
-            return halt("CPU 调节期间测温不完整")
+            return release("CPU 调节期间测温不完整", retry: .restart)
         }
         if config.mode == .manual {
             desired = config.manual
             return Advice(state: .manual, step: step, reason: "按手动档位调节")
         }
         if jointIndex == nil && step > config.maxStep { step = config.maxStep }
-        let partial = protection.partialCPU
-        let response = Regulation(window, s, config, partial: partial, policy: plan)
+        let partial = protection.partialCPU || waitingForCPUCooling
+        // Reuse only a verified thermal decision, never a stale power sample or cap.
+        let resumeHot = hotConfirmation.map { now >= $0 && now - $0 <= Double(config[.maxGap]) } == true
+        let response = Regulation(window, s, config, partial: partial, policy: plan, confirmedHot: resumeHot)
+        if resumeHot && response.heat > 0 && !partial && s.validCPU == 112 && s.validGPU == 44 {
+            overSince = now - Double(config[.attack])
+        }
         power = response.power
         guard response.ready else {
             // 读回新档后，功率窗口与超标计时可以同时积累。这里不能换档，
@@ -287,7 +399,16 @@ struct Governor {
             coolSince = nil
             return Advice(state: .warming, step: step, reason: "等待连续的温度或功率读数")
         }
+        if response.cool && protection.temperatureLimit(margin: Double(config[.handbackGap])) != nil {
+            coolSince = nil
+            return Advice(state: .holding, step: step, reason: "接近保护温度，禁止升档")
+        }
         if config.actuator == .domains { return coordinate(s, response, previous: previous) }
+        if config.actuator == .gpu && s.feedback?.phase == .readOnly {
+            overSince = nil
+            coolSince = nil
+            return Advice(state: .holding, step: step, reason: "GPU 目标来源待核对，仅观察 GPU")
+        }
         var hot = response.lowering ? [response.reason] : []
         var cool = response.cool
         for key in plan.targets where key == .pAbove || key == .eAbove {

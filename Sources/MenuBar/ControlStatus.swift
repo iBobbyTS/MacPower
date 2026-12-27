@@ -19,8 +19,8 @@ struct ControlStatus {
 
     mutating func observe(_ sample: Sample, domains: DomainRequest) {
         waitingCPU = sample.supported && sample.cpuPending(domains)
-        let gpuConfirmed = domains.gpu != .stock && waitingCPU
-        holding = sample.supported && domains != .stock && (sample.matches(domains) || gpuConfirmed)
+        let cpuConfirmed = (domains.p != 0 || domains.e != 0) && sample.matches(domains)
+        holding = sample.supported && (cpuConfirmed || sample.holdsGPU(domains.gpu))
     }
     mutating func observe(_ sample: Sample, actuator: Actuator, requested step: Int) {
         waitingCPU = false
@@ -29,7 +29,7 @@ struct ControlStatus {
             holding = sample.source == "AC" && step == 0 && sample.lowPower == true
         } else if GPUCap.allCases.indices.contains(step) {
             let requested = GPUCap.allCases[step]
-            holding = requested != .stock && sample.gpuTarget == requested.mW
+            holding = sample.holdsGPU(requested)
         } else { holding = false }
     }
     mutating func markYield(_ reason: String, confirmed: Bool = false) {

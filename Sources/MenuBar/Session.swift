@@ -46,7 +46,7 @@ struct Outcome {
         if actuator != .gpu && status == 90 { return "后台服务连接失败，请复核原值和服务签名" }
         if actuator != .gpu && status == 75 { return "后台服务正在处理其他会话，请复核当前设置" }
         if actuator == .domains {
-            if verified { return "P 核、E 核和 GPU 已归还" }
+            if verified { return "已核对，应用请求均已撤销" }
             if trace.contains("(-128)") { return "已取消系统授权" }
             if !returned { return "归还未确认，请核对核心簇在线开关和三域读回" }
             if trace.contains("domain_status 44") { return "无法写入控制日志" }
@@ -60,7 +60,10 @@ struct Outcome {
             case 45: return "未能确认双簇在线和连续完整采样"
             case 46: return "CPU 达到跟随保护温度"
             case 47: return "CPU 温度通道暂时停报"
-            case 80, 81: return "独立监护发现执行端超时或退出"
+            case 48: return "执行端安全检查超时"
+            case Int(MPPlatformPressure): return "系统热压力或性能限制介入"
+            case 80: return "执行端心跳超时，独立监护已核对归还"
+            case 81: return "执行端异常退出，已停止自动调节"
             case 13: return "驱动未完整接受请求"
             case 16: return "原厂约束变化，已停止调节"
             case 18: return "目标被修改或读回缺失"
@@ -88,8 +91,16 @@ struct Outcome {
 }
 
 // 单次用户发起的会话。调用者必须串行发送策略结果。执行端独立检查心跳与请求归属。
+struct SessionInterruption: LocalizedError {
+    let errorDescription: String?
+    init(_ reason: String) { errorDescription = reason }
+}
+
 protocol SessionDriver: AnyObject {
     var config: Settings { get }
+    func updateGoals(from governor: Governor)
+    var requiresFeedback: Bool { get }
+    func feedback(at time: Double) throws -> DomainFeedback?
     var before: PowerModes? { get }
     var waitingForAuthorization: Bool { get }
     var lastRequest: DomainRequest? { get }
@@ -99,7 +110,8 @@ protocol SessionDriver: AnyObject {
 }
 
 struct StockReceipt: Equatable {
-    enum Reason: UInt64 { case requested = 0, cpuHot = 46, cpuCoverage = 47 }
+    enum Reason: UInt64 { case requested = 0, cpuHot = 46, cpuCoverage = 47, factoryLimit = 49 }
+    var cooling = false
     let nanoseconds: UInt64
     let reason: Reason
     var time: Double { Double(nanoseconds) / 1e9 }
@@ -120,12 +132,17 @@ protocol ObservingSession: SessionDriver {
 }
 
 final class ControlSession: ObservingSession {
-    let config: Settings
+    private(set) var config: Settings
+    func updateGoals(from governor: Governor) { config = governor.config }
     let process = Process()
     let before: PowerModes?
     private let command: FileHandle?
     private let channel: ACChannel?
     private var domains: DomainChannel?
+    var requiresFeedback: Bool { domains != nil }
+    func feedback(at time: Double) throws -> DomainFeedback? {
+        try domains?.feedback(at: time, maxGap: config[.maxGap])
+    }
     var waitingForAuthorization: Bool { domains?.connected == false }
     private(set) var lastRequest: DomainRequest?
     private(set) var closed = false
@@ -138,14 +155,18 @@ final class ControlSession: ObservingSession {
         completion: @escaping (Outcome) -> Void
     ) throws {
         let c = try settings.validated()
-        if let reason = Governor.canStart(sample, c, now: continuousTime()) { throw ControlError.failure(reason) }
+        let viaHelper = c.actuator == .gpu && HelperService.canFollowGPU
+        if let reason = Protection(c, sample, helperGPU: viaHelper).startProblem(now: continuousTime()) {
+            throw SessionInterruption(reason)
+        }
         config = c
         let input = Pipe()
         process.standardInput = input
         process.standardOutput = output
         process.standardError = output
         var request: (String, String, [NSNumber])?
-        switch c.actuator {
+        let backend: Actuator = viaHelper ? .domains : c.actuator
+        switch backend {
         case .domains:
             before = nil
             channel = nil
@@ -178,7 +199,7 @@ final class ControlSession: ObservingSession {
             let original = before
             guard MPRequest(request.0, request.1, request.2, { code, trace in
                 let after = c.actuator == .system ? PowerModes.read() : nil
-                completion(Outcome(actuator: c.actuator, status: code, trace: trace, before: original, after: after))
+                completion(Outcome(actuator: backend, status: code, trace: trace, before: original, after: after))
             }) else { throw ControlError.failure("无法校验后台服务签名") }
             return
         }
@@ -225,20 +246,26 @@ final class ControlSession: ObservingSession {
 
     func send(_ advice: Advice, sample: Sample) throws {
         let now = continuousTime()
-        guard !closed, (config.actuator != .gpu || process.isRunning), !advice.stop,
+        guard sample.isFresh(at: now, config) else { throw SessionInterruption("样本过期") }
+        guard !closed, (command == nil || process.isRunning), !advice.stop,
             (0...config.maxStep).contains(advice.step)
-                || (config.mode == .automatic && config.actuator != .system && advice.request == .stock && advice.step == GPUCap.stock.index),
-            sample.isFresh(at: now, config)
+                || (config.mode == .automatic && config.actuator != .system && advice.step == GPUCap.stock.index
+                    && (advice.request == .stock || (config.actuator == .domains && advice.missing
+                        && advice.request.gpu == .stock && lastRequest?.p == advice.request.p
+                        && lastRequest?.e == advice.request.e)))
         else {
             close()
-            throw ControlError.failure("会话结束或样本过期")
+            throw ControlError.failure("会话结束或请求无效")
         }
         if let domains {
             guard try domains.connectIfReady() else { return }
             if lastRequest == nil {
-                guard !advice.missing, Governor.canStart(sample, config, now: now) == nil else {
-                    throw ControlError.failure("连接后启动条件已变化")
+                guard !advice.missing, Protection(config, sample, helperGPU: true).startProblem(now: now) == nil else {
+                    throw SessionInterruption("连接后启动条件已变化")
                 }
+            }
+            guard config.actuator != .gpu || (advice.request.p == 0 && advice.request.e == 0) else {
+                throw ControlError.failure("仅 GPU 会话不能调整 CPU")
             }
             try domains.send(advice.request, sampledAt: sample.time)
         } else if let command {

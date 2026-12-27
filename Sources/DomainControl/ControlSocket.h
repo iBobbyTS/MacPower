@@ -13,8 +13,22 @@
 enum {
   MPDomainObserveReturns = 4,
   MPDomainPause = 1,
-  MPDomainResume = 2
+  MPDomainResume = 2,
+  MPDomainResumeCooling = 3
 };
+
+// Server → menu. A high bit in word 2 distinguishes the once-per-heartbeat
+// observation from a stock receipt. Only the latter can authorize a resume.
+enum {
+  MPGPUReleased = 0, MPGPUOwned = 1, MPGPUFactory = 2, MPGPUReadOnly = 3,
+  MPGPUFollowing = 4, MPFactoryRestricted = 49,
+  MPPlatformPressure = 50
+};
+static inline uint64_t MPFeedbackWord(unsigned cap, unsigned phase, unsigned limited,
+                                     unsigned generation) {
+  return (1ULL<<63) | cap | ((uint64_t)phase<<20) | ((uint64_t)!!limited<<24)
+         | ((uint64_t)generation<<25);
+}
 
 // Each authorization has a private listening endpoint owned by the GUI.
 // No command is sent until a privileged peer connects.

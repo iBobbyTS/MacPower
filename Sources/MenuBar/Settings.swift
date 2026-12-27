@@ -139,7 +139,7 @@ enum Tuning: String, CaseIterable {
         switch self {
         case .handbackGap: return Field("重试前低于保护值", "°C", 2...25)
         case .recoveryDelay: return Field("恢复观察", "秒", 3...180)
-        case .retryLimit: return Field("自动重试上限", "次", 0...5)
+        case .retryLimit: return Field("连续重试上限", "次", 0...5)
         case .meterLagMS: return Field("整机读数延迟", "ms", 0...3000)
         case .powerMargin: return Field("功率余量", "W", 0...8)
         case .leadMS: return Field("温度预测提前", "ms", 0...4000)
@@ -229,7 +229,7 @@ struct Settings: Codable, Equatable {
         return GPUCap.allCases[step].name
     }
     var automaticReentry: Bool {
-        mode == .automatic && actuator == .domains && self[.retryLimit] > 0
+        mode == .automatic && actuator != .system && self[.retryLimit] > 0
     }
     var activeTargets: [Rule] {
         guard mode == .automatic else { return [] }

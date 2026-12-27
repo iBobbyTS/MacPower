@@ -43,30 +43,44 @@ static Targets current(void) {
 static BOOL equal(Targets a, Targets b) {
   return a.p0 == b.p0 && a.p1 == b.p1 && a.e == b.e && a.gpu == b.gpu;
 }
+// CPU requests have separate slots. GPU shares its readback with the factory.
+static BOOL cpuMatches(Targets value, Targets expected) {
+  value.gpu=expected.gpu;
+  return equal(value,expected);
+}
 static BOOL allowed(uint64_t p, uint64_t e, uint64_t gpu) {
   NSArray *efficiency = [MPLocalTelemetry clusterFrequencies:NO];
   return (!p || [[MPLocalTelemetry clusterFrequencies:YES] containsObject:@(p)]) &&
          (!e || ([efficiency containsObject:@(e)] && ![efficiency.lastObject isEqual:@(e)])) &&
          MPGPUAllowed(gpu);
 }
-static BOOL safe(View v, int gpu) {
-  if (!clearState(v, gpu)) return NO;
+static bool cpuTarget(Targets t) {
+  return t.p0 || t.p1 || t.e;
+}
+static int platformStatus(View v, bool cpu) {
+  if (!clearState(v, v.target)) return v.pressure ? MPPlatformPressure : 16;
   NSMutableDictionary *s = [NSMutableDictionary dictionary];
   MPReadSystemSnapshot(s);
   // The two snapshots can straddle a cable change. Validate each source
   // independently. clearState already checks the first reading.
   BOOL supply = [s[@"source"] isEqual:@"AC"] ||
       (allowBattery && [s[@"source"] isEqual:@"battery"]);
-  return supply && [s[@"batteryPresent"] isEqual:@YES] &&
-         [s[@"lowBatteryWarning"] intValue] < 2 &&
-         ![s[@"batteryFailure"] boolValue] && ![s[@"thermalWarning"] intValue] &&
-         (!s[@"speedLimitPct"] || [s[@"speedLimitPct"] intValue] >= 100) &&
-         (!s[@"schedulerLimitPct"] || [s[@"schedulerLimitPct"] intValue] >= 100) &&
-         (!s[@"availableCPUs"] || [s[@"availableCPUs"] intValue] >= 14);
+  if (!supply || ![s[@"batteryPresent"] isEqual:@YES] ||
+      [s[@"lowBatteryWarning"] intValue] >= 2 || [s[@"batteryFailure"] boolValue]) return 16;
+  if ([s[@"thermalWarning"] intValue] || [s[@"thermal"] intValue]) return MPPlatformPressure;
+  if (cpu && ((s[@"speedLimitPct"] && [s[@"speedLimitPct"] intValue] < 100) ||
+              (s[@"schedulerLimitPct"] && [s[@"schedulerLimitPct"] intValue] < 100) ||
+              (s[@"availableCPUs"] && [s[@"availableCPUs"] intValue] < 14))) return MPPlatformPressure;
+  return 0;
+}
+static int checkTargets(Targets expected, bool cpu) {
+  if (!cpuMatches(current(),expected)) return 18;
+  View v=view();
+  if (v.target<=0) return 18;
+  return platformStatus(v,cpu);
 }
 static int check(Targets expected) {
-  if (!equal(current(), expected)) return 18;
-  return safe(view(), expected.gpu) ? 0 : 16;
+  return checkTargets(expected,cpuTarget(expected));
 }
 
 
@@ -76,15 +90,27 @@ static int check(Targets expected) {
 typedef struct {
   _Atomic uint64_t tick, pair[4];
   atomic_bool hold, touched, running;
+  AuditQueue log;
+  atomic_int phase;
+  atomic_bool ending;
+  GPUStream gpuEvents;
+  atomic_int gpuBase;
+  _Atomic uint64_t gpuStart, gpuEnd;
 } Shared;
 static Shared *shared;
+enum { MPStarting, MPLoop, MPHealth, MPPrepare, MPPlan, MPReadback, MPGate,
+       MPWrite, MPAck, MPGPU, MPRelease, MPFinish };
+static const char *const phaseNames[]={"start","poll","health","prepare","audit","readback",
+                                     "gate","cpu_write","cpu_ack","gpu","return","finish"};
+static uint64_t missedAge;
+static int missedPhase;
 static pid_t supervisor;
 static uint64_t heldAt, lastHealth, deadline;
 static int64_t sleepBase;
 static int channel=-1;
 static uint64_t stamp(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW); }
 static int64_t sleepOffset(void) { return (int64_t)stamp()-(int64_t)ns(); }
-// A peer closing during preflight or fsync must stop before the write,
+// A peer closing during preflight or logging must stop before the write,
 // just like EOF in poll. Keep actual deadline and supervisor errors distinct.
 enum { clientClosed = -2 };
 static bool connected(void) {
@@ -121,13 +147,21 @@ static bool confirmedOnline(void) {
   unsigned mask=online;
   return mask==7 || (mask==topologyUnknown && heldSnapshot);
 }
+// A missed freshness deadline always tears down this worker. Only an isolated
+// timeout can be considered for a new session after verified restoration.
+static int healthTimeout(const char *phase, uint64_t age) {
+  if (!recordEvent(false,"health_timeout phase=%s ageNS=%llu",phase,age)) return 44;
+  if (!armed || !lastHealth || invalid || finished || !shared->hold || holdStatus()!=1 ||
+      !confirmedOnline() || liveMask()!=16383 || llabs(sleepOffset()-sleepBase)>50000000) return 41;
+  return 48;
+}
 static int gate(bool includeE) {
-  if (restriction) return 16;
   if (quit || getppid()!=supervisor || stamp()>=deadline) return 23;
   if (!connected()) return clientClosed;
   if (invalid || finished || !armed || !shared->hold || holdStatus()!=1 ||
       !confirmedOnline() || liveMask()!=16383 || llabs(sleepOffset()-sleepBase)>50000000) return 41;
-  if (stamp()-lastHealth>=240000000) return 42;
+  uint64_t age=stamp()-lastHealth;
+  if (age>=240000000) return healthTimeout("write",age);
   for (int i=0;i<(includeE?3:2);i++)
     if (!fresh(selected[i],heldAt,ticks())) return 43;
   return 0;
@@ -146,75 +180,85 @@ static bool writeCPU(int i,int value) {
                                       (__bridge CFNumberRef)@(value))==KERN_SUCCESS;
 #endif
 }
+#include "GPUFollow.h"
 static int apply(Targets *owned, Targets next) {
   if (next.p0!=next.p1 || !allowed(next.p0,next.e,next.gpu)) return 24;
-  int *fields[]={&owned->p0,&owned->p1,&owned->e,&owned->gpu};
-  for (int i=0;i<4;i++) {
+  int *fields[]={&owned->p0,&owned->p1,&owned->e};
+  for (int i=0;i<3;i++) {
     int old=*fields[i], cap=i==2 ? next.e : next.p0;
-    uint64_t event=i<3 ? selected[i] : 0;
-    int target=i<3 ? cappedMHz(i,event,cap) : next.gpu;
+    uint64_t event=selected[i];
+    int target=boundedMHz(i,event,cap);
     if (target<0) return 43;
     if (old==target) continue;
-    if (!equal(current(),*owned)) return 18;
+    if (!cpuMatches(current(),*owned)) return 18;
     int source=event ? (int)(i==2 ? mpEfficiencyMHz : mpPerformanceMHz)[event&31] : 0;
+    shared->phase=MPPlan;
     if (!recordEvent(true,"plan domain=%d old=%d target=%d cap=%d native=%d eventTicks=%llu mask=%u",
                i,old,target,cap,source,event>>5,(unsigned)online)) return 44;
-    if (!equal(current(),*owned)) return 18;
+    shared->phase=MPReadback;
+    if (!cpuMatches(current(),*owned)) return 18;
+    shared->phase=MPGate;
     if (quit || stamp()>=deadline) return 23;
     if (!connected()) return clientClosed;
-    if (i<3 && target) {
+    if (target) {
       int rc=gate(next.e!=0);
       if (rc) return rc;
-      // A full sync can span a factory change. Drop stale plans, including
+      // Planning can span a factory change. Drop stale plans, including
       // upward transitions. The next cycle computes directly from CLPC.
-      if (cappedMHz(i,selected[i],cap)!=target) {
+      if (boundedMHz(i,selected[i],cap)!=target) {
         if (!recordEvent(false,"skip stale domain=%d target=%d",i,target)) return 44;
         continue;
       }
-      if (holdStatus()!=1 || liveMask()!=16383 || !confirmedOnline() || invalid || finished || restriction) return 41;
+      if (holdStatus()!=1 || liveMask()!=16383 || !confirmedOnline() || invalid || finished) return 41;
+      if (boundedMHz(i,selected[i],cap)!=target) continue;
     }
-    if (i<3 && target) unpublished[i]=false;
+    if (target) unpublished[i]=false;
     shared->pair[i]=transaction(old,target);
     shared->touched=true;
     uint64_t before=stamp();
-    int rc=i<3 ? (writeCPU(i,target)?0:13) : changeTarget(old,target);
-    int ack=i<3 ? readCPU(i) : number(@"MaxGPUAbsolutePower");
+    shared->phase=MPWrite;
+    int rc=writeCPU(i,target)?0:13;
+    shared->phase=MPAck;
+    int ack=readCPU(i);
     uint64_t elapsed=stamp()-before;
     if (ack==target) {
       *fields[i]=target;
-      shared->pair[i]=target==(i==3?baseline:0) ? 0 : transaction(target,target);
+      shared->pair[i]=target ? transaction(target,target) : 0;
     }
     if (!recordEvent(false,"ack domain=%d sent=%d actual=%d rc=%d ns=%llu",i,target,ack,rc,elapsed)) return 44;
-    if (rc==6) return 18;
     if (rc || ack!=target || elapsed>180000000) return 13;
   }
-  return 0;
+  shared->phase=MPGPU;
+  return gpuFollow(owned,next.gpu);
+}
+static bool returned(Targets t) {
+  return cpuMatches(t,stock) && !shared->pair[3] && t.gpu>0;
 }
 static bool releaseOwned(void) {
+  shared->phase=MPRelease;
   armed=false;
+  gpuRequested=false;
   resetSnapshot();
   for (int attempt=0;attempt<6;attempt++) {
-    for (int i=0;i<4;i++) {
+    for (int i=0;i<3;i++) {
       uint64_t pair=shared->pair[i];
       if (!pair) continue;
-      int value=i<3?readCPU(i):number(@"MaxGPUAbsolutePower");
-      int base=i<3?0:baseline;
+      int value=readCPU(i);
       if (value<0) continue;
-      if (value!=base && !owns(pair,value)) {
+      if (value && !owns(pair,value)) {
         recordEvent(false,"external domain=%d value=%d",i,value);
         shared->pair[i]=0;
         continue;
       }
-      if (value!=base) {
+      if (value) {
         recordEvent(true,"clear domain=%d value=%d",i,value);
-        if (i<3) {
-          if (readCPU(i)==value) writeCPU(i,0);
-        } else changeTarget(value,baseline);
+        if (readCPU(i)==value) writeCPU(i,0);
       }
-      int ack=i<3?readCPU(i):number(@"MaxGPUAbsolutePower");
+      int ack=readCPU(i);
       recordEvent(false,"clear_ack domain=%d actual=%d",i,ack);
-      if (ack==base) shared->pair[i]=0;
+      if (!ack) shared->pair[i]=0;
     }
+    releaseGPU();
     usleep(65000);
     if (!shared->pair[0] && !shared->pair[1] && !shared->pair[2] && !shared->pair[3]) break;
   }
@@ -232,7 +276,9 @@ static bool releaseOwned(void) {
   Targets after=current();
   int final=holdStatus();
   recordEvent(true,"restored hold=%d cpu=%d,%d,%d gpu=%d",final,after.p0,after.p1,after.e,after.gpu);
-  return !shared->hold && final==0 && equal(t,stock) && equal(after,stock);
+  gpuPhase=MPGPUReleased;
+  loggedCap=baseline;
+  return !shared->hold && final==0 && returned(t) && returned(after);
 }
 
 #ifndef MP_DOMAIN_MOCK
@@ -274,8 +320,8 @@ static void observeTemperature(bool full, bool active, double mean) {
 }
 static uint64_t lastReport;
 // A residency delta alone never authorizes a write.
-static int health(Targets owned) {
-  int rc=check(owned);
+static int health(Targets owned, bool cpu) {
+  int rc=checkTargets(owned,cpu);
   if (rc) return rc;
   if (!shared->hold) return 0;
 #ifndef MP_DOMAIN_MOCK
@@ -306,15 +352,20 @@ static int health(Targets owned) {
       [s[@"P0"][@"downTicks"] longLongValue],[s[@"P1"][@"downTicks"] longLongValue],[s[@"E"][@"downTicks"] longLongValue])) return 44;
     lastReport=start;
   }
-  if (!valid || stamp()-start>=240000000) return 42;
+  if (!valid) return 42;
+  uint64_t elapsed=stamp()-start;
+  if (elapsed>=240000000) {
+    if (!armed || !full || hot) return 42;
+    return healthTimeout("snapshot",elapsed);
+  }
   // Every path below still ends the worker and verifies restoration. Only a
   // known, isolated sensor gap or temperature limit can allow a later session.
   if (armed && !full) {
     bool gap=residency && [s[@"cpuKnownGap"] boolValue] && s[@"cpuReferenceC"] &&
       [s[@"validSensors"] intValue]+[s[@"cpuUnavailableTp"] intValue]==112;
-    return gap && !hot && !invalid && !restriction ? 47 : 42;
+    return gap && !hot && !invalid ? 47 : 42;
   }
-  if (hot) return full && !invalid && !restriction ? 46 : 42;
+  if (hot) return full && !invalid ? 46 : 42;
   observeTemperature(full,active,[s[@"cpuMeanC"] doubleValue]);
   lastHealth=start;
 #else
@@ -340,7 +391,6 @@ static int startTrace(void) {
 }
 static int prepareCPU(Targets owned, bool includeE) {
   if (invalid || finished) return 41;
-  if (restriction) return 16;
   int traceResult=startTrace();
   if (traceResult) return traceResult;
   if (!shared->hold) {
@@ -349,7 +399,7 @@ static int prepareCPU(Targets owned, bool includeE) {
     unsigned mask=online;
     if (ticks()-origin<108000000ULL || (mask!=7 && mask!=topologyUnknown) ||
         liveMask()!=16383) return 0;
-    if (holdStatus()!=0 || !equal(current(),owned)) return 18;
+    if (holdStatus()!=0 || !cpuMatches(current(),owned)) return 18;
     if (!recordEvent(true,"acquire_hold")) return 44;
     if (quit || getppid()!=supervisor || stamp()>=deadline || holdStatus()!=0) return 41;
     if (!connected()) return clientClosed;
@@ -389,24 +439,41 @@ static int prepareCPU(Targets owned, bool includeE) {
 typedef struct {
   Targets goal;
   uint64_t returnedAt;
+  unsigned pressureGeneration, lastPressure;
+  bool returnedCPU, pressure;
 } DomainCycle;
 
-static int observationHealth(void) {
-  if (restriction) return 16;
+static bool needsCPU(Targets goal) {
+  return cpuTarget(goal) || armed || shared->hold;
+}
+static bool blockedDuringReturn(const DomainCycle *cycle) {
+  return cycle->pressure;
+}
+static int observationHealth(DomainCycle *cycle) {
   if (invalid || finished || !origin || armed || shared->hold || holdStatus()!=0) return 41;
-  return check(stock);
+  if (shared->pair[3]) return 18;
+  int rc=checkTargets(stock,cycle->returnedCPU);
+  // The observer has no live requests. A second, brief thermal event must
+  // invalidate cooling evidence even if it clears between two heartbeats.
+  if (rc && rc!=MPPlatformPressure) return rc;
+  if (rc && !cycle->pressure) cycle->pressureGeneration++;
+  cycle->pressure=rc!=0;
+  return 0;
 }
 static int enterObservation(int fd,DomainCycle *cycle,Targets *owned,int cause) {
-  if (!observeReturns || !prepareTrace || (cause && cause!=46 && cause!=47)) return 24;
-  if (cycle->returnedAt) return observationHealth();
+  if (!observeReturns || !prepareTrace ||
+      (cause && cause!=46 && cause!=47 && cause!=MPFactoryRestricted)) return 24;
+  if (cycle->returnedAt) return observationHealth(cycle);
+  cycle->returnedCPU=cycle->returnedCPU || needsCPU(cycle->goal);
   cycle->goal=stock;
   if (!releaseOwned()) return 22;
   *owned=stock;
   lastHealth=0;
   gpuReadyForCPU=false;
   observeTemperature(false,false,0);
-  int rc=observationHealth();
+  int rc=observationHealth(cycle);
   if (rc) return rc;
+  if (blockedDuringReturn(cycle)) cause=MPFactoryRestricted;
   uint64_t receipt[2]={stamp(),(uint64_t)cause};
   if (!recordEvent(true,"observing returnNS=%llu cause=%d online=%u",receipt[0],cause,(unsigned)online)) return 44;
   // A user may cancel while the hardware is being restored. As with EOF
@@ -432,28 +499,93 @@ static int receiveGoal(int fd,DomainCycle *cycle,Targets *owned,const uint64_t f
   }
   if (!observeReturns || !prepareTrace) return 24;
   if (frame[1]==MPDomainPause && !frame[2]) return enterObservation(fd,cycle,owned,0);
-  if (frame[1]!=MPDomainResume || !cycle->returnedAt || frame[2]!=cycle->returnedAt ||
+  bool cooling=frame[1]==MPDomainResumeCooling;
+  if ((!cooling && frame[1]!=MPDomainResume) || !cycle->returnedAt || frame[2]!=cycle->returnedAt ||
       frame[0]<=cycle->returnedAt || !equal(*owned,stock)) return 24;
-  int rc=observationHealth();
+  int rc=observationHealth(cycle);
   if (rc) return rc;
-  if (!recordEvent(true,"resume returnNS=%llu online=%u",cycle->returnedAt,(unsigned)online)) return 44;
+  // Only platform pressure invalidates the observation. Per-cluster
+  // ceilings are re-read for every CPU plan, including the first one.
+  if (blockedDuringReturn(cycle) || cycle->pressureGeneration!=cycle->lastPressure) {
+    cycle->returnedAt=0;
+    return enterObservation(fd,cycle,owned,MPFactoryRestricted);
+  }
+  if (!recordEvent(true,"resume returnNS=%llu online=%u cooling=%d",cycle->returnedAt,(unsigned)online,cooling)) return 44;
   cycle->returnedAt=0;
+  cycle->returnedCPU=false;
+  cycle->pressureGeneration=0;
   cycle->goal=stock;
   return 0;
 }
+enum { healthIntervalNS=90000000 };
+// A slow driver call can consume the whole interval. Still poll for EOF
+// and commands, but do not add a blocking wait before overdue safety checks.
+static int pollDelay(bool cpu, uint64_t sinceCheck) {
+  if (!cpu) return 100;
+  return sinceCheck>=healthIntervalNS ? 0 : 20;
+}
+static int sendFeedback(int fd,uint64_t sample,DomainCycle *cycle) {
+  cycle->lastPressure=cycle->pressureGeneration;
+  unsigned generation=cycle->returnedAt ? cycle->pressureGeneration : limitGeneration;
+  uint64_t words[2]={sample,MPFeedbackWord(cycle->goal.gpu,gpuPhase,cycle->pressure,generation)};
+  ssize_t n=send(fd,words,sizeof words,MSG_DONTWAIT);
+  if (n==sizeof words) return 0;
+  if (n<0 && (errno==EPIPE || errno==ECONNRESET || errno==ENOTCONN)) return clientClosed;
+  return 24;
+}
+static int runControl(DomainCycle cycle,Targets *owned,uint64_t now,uint64_t *checked,
+                      bool ready,bool gpuOnlyWake) {
+  if (invalid || finished) return 41;
+  const bool cpu=needsCPU(cycle.goal);
+  refreshRestriction();
+  if (ready || (shared->hold && !lastHealth) || now-*checked>=healthIntervalNS) {
+    if (armed && now-lastHealth>=240000000) return healthTimeout("loop",now-lastHealth);
+    shared->phase=MPHealth;
+    int rc=health(*owned,cpu);
+    if (rc) return rc;
+    *checked=now;
+  }
+  const Targets goal=cycle.goal;
+  if (gpuOnlyWake) { shared->phase=MPGPU; return gpuFollow(owned,goal.gpu); }
+  Targets next=goal;
+  if (goal.p0 || goal.e) {
+    shared->phase=MPPrepare;
+    int rc=prepareCPU(*owned,goal.e!=0);
+    if (rc) return rc;
+    if (!armed) next.p0=next.p1=next.e=0;
+  } else if (shared->hold) {
+    if (!releaseOwned()) return 22;
+    *owned=stock;
+  }
+  if (!connected()) return clientClosed;
+  if (stamp()>=deadline) return 23;
+  return apply(owned,next);
+}
 static int loop(int fd,uint64_t timeout,Targets *owned) {
-  uint64_t last=0, checked=0, report=0;
+  uint64_t last=0, checked=0, report=0, cpuVisit=0;
   deadline=stamp()+timeout;
   sleepBase=sleepOffset();
   channel=fd;
   DomainCycle cycle={.goal=stock};
   while (!quit) {
     @autoreleasepool {
+      shared->phase=MPLoop;
       shared->tick=stamp();
-      struct pollfd p={.fd=fd,.events=POLLIN};
-      int ready=poll(&p,1,(cycle.goal.p0||cycle.goal.e)?20:100);
-      if (ready<0 && errno==EINTR) continue;
-      if (ready<0 || (p.revents&(POLLHUP|POLLERR|POLLNVAL))) break;
+      if (auditQueue && auditQueue->failed) return 44;
+      struct pollfd p[]={{.fd=fd,.events=POLLIN},{.fd=gpuWake[0],.events=POLLIN}};
+      bool cpu=cycle.goal.p0||cycle.goal.e;
+      uint64_t pollAt=stamp();
+      int delay=pollDelay(cpu,pollAt-checked);
+      if (cpu && cpuVisit && pollAt-cpuVisit<20000000 && delay)
+        delay=(int)((20000000-(pollAt-cpuVisit)+999999)/1000000);
+      int n=poll(p,2,delay);
+      if (n<0 && errno==EINTR) continue;
+      if (n<0 || (p[0].revents&(POLLHUP|POLLERR|POLLNVAL))) break;
+      bool ready=p[0].revents&POLLIN, wake=p[1].revents&POLLIN;
+      if (wake) {
+        char bytes[256];
+        (void)read(gpuWake[0],bytes,sizeof bytes);
+      }
       uint64_t now=stamp();
       if (now>=deadline || getppid()!=supervisor || llabs(sleepOffset()-sleepBase)>50000000) return 23;
       if (ready) {
@@ -469,45 +601,32 @@ static int loop(int fd,uint64_t timeout,Targets *owned) {
         if (rc) return rc;
       }
       if (!last) continue;
+      int rc;
       if (cycle.returnedAt) {
-        int rc=observationHealth();
-        if (rc) return rc;
-        continue;
+        rc=observationHealth(&cycle);
+        if (!rc) refreshRestriction();
+      } else {
+        // Process high-rate GPU notifications without speeding up PMGR writes
+        // or starving the 20 ms CPU loop and its independent health checks.
+        bool gpuOnly=wake && !ready && (!cpu || (cpuVisit && now-cpuVisit<20000000));
+        if (!gpuOnly) cpuVisit=now;
+        rc=runControl(cycle,owned,now,&checked,ready,gpuOnly);
+        if (observeReturns && (rc==46 || rc==47))
+          rc=enterObservation(fd,&cycle,owned,rc);
       }
-      const Targets goal=cycle.goal;
-      if (ready || (shared->hold && !lastHealth) || now-checked>=90000000) {
-        if (armed && now-lastHealth>=240000000) return 42;
-        int rc=health(*owned);
-        if (observeReturns && (rc==46 || rc==47)) {
-          int release=enterObservation(fd,&cycle,owned,rc);
-          if (release==clientClosed) break;
-          if (release) return release;
-          continue;
-        }
-        if (rc) return rc;
-        checked=now;
-      }
-      Targets next=goal;
-      if (goal.p0 || goal.e) {
-        int rc=prepareCPU(*owned,goal.e!=0);
-        if (rc==clientClosed) break;
-        if (rc) return rc;
-        if (!armed) next.p0=next.p1=next.e=0;
-      } else if (shared->hold) {
-        // Battery-only standby must also return the global powerdown policy.
-        if (!releaseOwned()) return 22;
-        *owned=stock;
-      }
-      if (!connected()) break;
-      if (stamp()>=deadline) return 23;
-      int rc=apply(owned,next);
+      if (!rc && ready) rc=sendFeedback(fd,last,&cycle);
       if (rc==clientClosed) break;
       if (rc) return rc;
+      if (cycle.returnedAt) continue;
+      const Targets goal=cycle.goal;
       if (now-report>=1000000000) {
         uint64_t a=selected[0],b=selected[1];
         if (!recordEvent(false,"control cap=%d native=%d,%d fixed=%d,%d,%d gpu=%d hold=%d online=%u lastPMGR=%u,%u eCap=%d eNative=%d ePMGR=%u",
               goal.p0,followMHz(a,4512),followMHz(b,4512),owned->p0,owned->p1,owned->e,
               owned->gpu,(int)shared->hold,(unsigned)online,(unsigned)observedMHz[0],(unsigned)observedMHz[1],goal.e,cappedMHz(2,selected[2],2592),(unsigned)observedMHz[2])) return 44;
+        if (!recordEvent(false,"gpu_follow cap=%d phase=%u native=%d live=%d writes=%u lost=%u skipped=%u cpuLimited=%d generation=%u",
+             goal.gpu,gpuPhase,(int)gpuStream->nativeMW,number(@"MaxGPUAbsolutePower"),
+             gpuWrites,gpuLost,gpuSkipped,(int)restriction,(unsigned)limitGeneration)) return 44;
         report=now;
       }
     }
@@ -517,7 +636,6 @@ static int loop(int fd,uint64_t timeout,Targets *owned) {
 
 static int supervise(pid_t child) {
   int status=0;
-  bool timeout=false;
   for (;;) {
     pid_t rc=waitpid(child,&status,WNOHANG);
     if (rc==child) break;
@@ -525,19 +643,22 @@ static int supervise(pid_t child) {
     if (rc<0) return 92;
     uint64_t beat=shared->tick, now=stamp();
     if (quit || now-beat>(shared->hold?600000000ULL:12000000000ULL)) {
-      timeout=true;
+      missedAge=now-beat;
+      missedPhase=shared->phase;
+      bool timeout=!quit && !shared->ending;
       kill(child,SIGTERM);
       usleep(90000);
       do { rc=waitpid(child,&status,WNOHANG); } while (rc<0 && errno==EINTR);
       if (rc==0) {
         kill(child,SIGKILL);
-        while (waitpid(child,&status,0)<0 && errno==EINTR) {}
+        do { rc=waitpid(child,&status,0); } while (rc<0 && errno==EINTR);
       }
-      break;
+      if (rc!=child) return 92;
+      return timeout && !quit ? 80 : 23;
     }
     usleep(15000);
   }
-  return timeout?80:(WIFEXITED(status)?WEXITSTATUS(status):81);
+  return WIFEXITED(status)?WEXITSTATUS(status):81;
 }
 
 #ifndef MP_DOMAIN_MOCK
@@ -551,13 +672,15 @@ static bool hardware(void) {
 }
 static int run(int fd,int seconds) {
   if (!hardware()) return 65;
-  Targets owned=current();
-  if (!safe(view(),baseline) || !equal(owned,stock) || holdStatus()!=0) return 11;
+  Targets owned=stock;
+  if (check(stock) || holdStatus()!=0) return 11;
   shared->running=true;
   // Subscribe as soon as the authenticated client connects. The first
   // heartbeat may otherwise come after the workload has already started.
-  int rc=prepareTrace ? startTrace() : 0;
+  int rc=startTrace();
   if (!rc) rc=loop(fd,seconds*1000000000ULL,&owned);
+  shared->ending=true;
+  shared->phase=MPFinish;
   recordEvent(false,"stop reason=%d invalid=%d restriction=%d online=%u hold=%d",rc,
         (int)invalid,(int)restriction,(unsigned)online,holdStatus());
   if (shared->touched || shared->hold) releaseOwned();
@@ -600,8 +723,10 @@ int main(int argc,char **argv) {
        client,meanLimit,peakLimit,batteryLimit,lidGuard)) return 44;
   shared=mmap(NULL,sizeof *shared,PROT_READ|PROT_WRITE,MAP_ANON|MAP_SHARED,-1,0);
   if (shared==MAP_FAILED) return 67;
+  gpuStream=&shared->gpuEvents;
   shared->tick=stamp();
   supervisor=getpid();
+  auditQueue=&shared->log;
   // Fork before starting Foundation, IOKit subscriptions or dispatch queues.
   pid_t child=fork();
   if (child<0) return 67;
@@ -609,6 +734,9 @@ int main(int argc,char **argv) {
     @autoreleasepool { int rc=run(fd,(int)seconds); _exit(rc); }
   }
   close(fd);
+  pthread_t writer;
+  bool started=pthread_create(&writer,NULL,writeAudit,auditQueue)==0;
+  if (!started) auditQueue->failed=true;
   int reason=supervise(child);
   if (reason==92) return 92; // Do not recover concurrently with an unconfirmed worker.
   @autoreleasepool {
@@ -620,11 +748,20 @@ int main(int argc,char **argv) {
       }
       if (shared->hold || shared->pair[0] || shared->pair[1] || shared->pair[2] || shared->pair[3])
         releaseOwned();
-      ok=!shared->hold && holdStatus()==0 && equal(current(),stock);
+      ok=!shared->hold && holdStatus()==0 && returned(current());
       usleep(100000);
-      ok=ok && holdStatus()==0 && equal(current(),stock);
+      ok=ok && holdStatus()==0 && returned(current());
     }
-    recordEvent(true,"end reason=%d touched=%d restored=%d",reason,(int)shared->touched,ok);
+    // The worker is gone and hardware recovery is complete. Only now
+    // may we wait for the outstanding journal entries.
+    auditQueue->closing=true;
+    if (started) pthread_join(writer,NULL);
+    auditQueue=NULL;
+    if (missedAge) recordEvent(false,"watchdog phase=%s ageNS=%llu",phaseNames[missedPhase],missedAge);
+    recordEvent(false,"audit maxWriteNS=%llu maxSyncNS=%llu failed=%d",
+                (uint64_t)shared->log.writeMax,(uint64_t)shared->log.syncMax,(int)shared->log.failed);
+    if (shared->log.failed && ok) reason=44;
+    if (!recordEvent(true,"end reason=%d touched=%d restored=%d",reason,(int)shared->touched,ok) && ok) reason=44;
     fprintf(stderr,"domain_end %d %d %d\n",reason,(int)shared->touched,ok);
     return ok?reason:22;
   }

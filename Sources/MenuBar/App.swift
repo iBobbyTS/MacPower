@@ -74,10 +74,16 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func suspend(_ notice: Notification) {
-        model.suspend("会话切换、休眠或关机")
+        switch notice.name {
+        case NSWorkspace.willSleepNotification: model.suspend(.sleep)
+        case NSWorkspace.sessionDidResignActiveNotification: model.suspend(.inactive)
+        default: model.suspend(.shutdown)
+        }
         popover.performClose(nil)
     }
-    @objc private func resume(_ notice: Notification) { model.resume() }
+    @objc private func resume(_ notice: Notification) {
+        model.resume(notice.name == NSWorkspace.didWakeNotification ? .sleep : .inactive)
+    }
     @objc private func systemChanged(_ notice: Notification) {
         guard model.running else { return }
         let state = ProcessInfo.processInfo
@@ -107,7 +113,7 @@ final class MenuDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         button.image = tone.statusImage(text, warning: warning)
         let note =
-            model.status.systemReason ?? model.configIssue ?? model.issue ?? model.advice?.reason ?? ""
+            model.yieldReason ?? model.configIssue ?? model.issue ?? model.advice?.reason ?? ""
         button.toolTip = "MacPower · \(model.status.label)\n\(scope.title) \(watts)　较高均温 \(temp)C\n" + note
         button.setAccessibilityValue(model.status.label + " " + text)
     }

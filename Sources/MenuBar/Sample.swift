@@ -83,12 +83,15 @@ struct Sample {
     var p0Unpublished, p1Unpublished: Bool
     var fixedConflict: Bool
     var gpuTarget: Int?
+    var feedback: DomainFeedback?
+    var expectsFeedback = false
     var gpuMax: Int?
     var gpuPPM: Int?
     var gpuCLTMPerf: Int?
     var gpuPPMPerf: Int?
     var readMS: Double?
     var warning: Bool
+    var cpuLimited: Bool
 
     init(_ d: [String: Any], supported: Bool = true, time: Double = continuousTime(), date: Date = Date()) {
         func number(_ key: String) -> NSNumber? {
@@ -163,15 +166,26 @@ struct Sample {
         gpuCLTMPerf = number("CLTMPerfMax")?.intValue
         gpuPPMPerf = number("PPMPerfMax")?.intValue
         readMS = number("readMS")?.doubleValue
-        warning =
-            (number("thermalWarning")?.intValue ?? 0) != 0
-            || (number("speedLimitPct")?.intValue ?? 100) < 100
+        warning = (number("thermalWarning")?.intValue ?? 0) != 0
+        cpuLimited =
+            (number("speedLimitPct")?.intValue ?? 100) < 100
             || (number("schedulerLimitPct")?.intValue ?? 100) < 100
             || (number("availableCPUs")?.intValue ?? 14) < 14
     }
     func cpuPending(_ request: DomainRequest) -> Bool {
         (request.p != 0 || request.e != 0) && !hasCPURequest
             && matches(DomainRequest(gpu: request.gpu))
+    }
+    func holdsGPU(_ cap: GPUCap) -> Bool {
+        guard cap != .stock, gpuTarget == cap.mW else { return false }
+        guard let feedback else { return !expectsFeedback }
+        return feedback.phase == .owned && feedback.cap == cap
+    }
+    // A domain acknowledgement accepts the cap for following. The actual
+    // AGX field may already hold a newer factory value. Do not infer ownership.
+    func acceptsGPU(_ cap: GPUCap) -> Bool {
+        guard let feedback else { return !expectsFeedback && gpuTarget == cap.mW }
+        return feedback.cap == cap && (gpuTarget ?? 0) > 0
     }
     func matches(_ request: DomainRequest) -> Bool {
         func follows(_ v: Int?) -> Bool {
@@ -184,7 +198,7 @@ struct Sample {
             : eFixed.map { Steps.e.contains($0) && $0 <= request.e } == true
         return (follows(p0Fixed) || (request.p == 0 && p0Unpublished))
             && (follows(p1Fixed) || (request.p == 0 && p1Unpublished)) && efficiencyMatches
-            && gpuTarget == request.gpu.mW
+            && acceptsGPU(request.gpu)
     }
     // A recognized group pattern permits waiting, never authorizes a CPU write.
     var waitingForGPU: Bool {

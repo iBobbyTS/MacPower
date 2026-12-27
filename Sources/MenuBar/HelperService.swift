@@ -3,6 +3,7 @@ import ServiceManagement
 
 enum HelperService {
     static let service = SMAppService.daemon(plistName: "local.macpower.limiter.helper.plist")
+    static var canFollowGPU: Bool { service.status == .enabled }
 
     static var state: String {
         switch service.status {

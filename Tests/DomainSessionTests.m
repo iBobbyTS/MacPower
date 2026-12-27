@@ -38,9 +38,10 @@ static kern_return_t fakeWrite(io_service_t service, CFTypeRef val) {
   return 0;
 }
 static void mockState(NSMutableDictionary *d) {
-  d[@"source"] = (scenario >= 5 && scenario != 8) ? @"battery" : @"AC";
+  d[@"source"] = (scenario >= 5 && scenario < 8) ? @"battery" : @"AC";
   d[@"batteryPresent"] = @YES;
   if (scenario == 4) d[@"speedLimitPct"] = @80;
+  if (scenario == 9) d[@"thermalWarning"] = @1;
 }
 @interface FakeInfo:NSObject
 + (instancetype)processInfo;
@@ -53,7 +54,7 @@ static void mockState(NSMutableDictionary *d) {
 - (NSProcessInfoThermalState)thermalState { return 0; }
 @end
 static CFTypeRef mockPower(void) {return CFRetain(kCFBooleanTrue);}
-static CFStringRef mockType(CFTypeRef v) {(void)v;return scenario == 7 ? CFSTR(kIOPMUPSPowerKey) : scenario >= 5 ? CFSTR(kIOPMBatteryPowerKey) : CFSTR(kIOPMACPowerKey);}
+static CFStringRef mockType(CFTypeRef v) {(void)v;return scenario == 7 ? CFSTR(kIOPMUPSPowerKey) : scenario >= 5 && scenario <= 8 ? CFSTR(kIOPMBatteryPowerKey) : CFSTR(kIOPMACPowerKey);}
 #define IOPSCopyPowerSourcesInfo mockPower
 #define IOPSGetProvidingPowerSourceType mockType
 #define IOPSGetBatteryWarningLevel() (scenario == 6 ? kIOPSLowBatteryWarningEarly : kIOPSLowBatteryWarningNone)
@@ -69,6 +70,13 @@ static Shared memory;
 static Targets reset(int fault) {
   shared=&memory;
   memset(shared,0,sizeof *shared);
+  gpuStream=&shared->gpuEvents;
+  origin=ticks()-240000000;
+  gpuPhase=MPGPUReleased; loggedCap=baseline; lastGPUEvent=0;
+  restoredFrom=restoredUntil=0;
+  limitGeneration=0;
+  for (int i=0;i<6;i++) ceilings[i]=0;
+  for (int i=0;i<6;i++) limitedAt[i]=clearAt[i]=0;
   shared->hold=true;
   mockMask=16383; mockHold=1;
   invalid=restriction=finished=false;
@@ -78,10 +86,104 @@ static Targets reset(int fault) {
   heldAt=ticks()-1000;
   selected[0]=selected[1]=((ticks()-100)<<5)|19;
   selected[2]=((ticks()-100)<<5)|6;
+  for (int i=0;i<3;i++) ceilings[i]=selected[i];
   armed=true; online=7;
   cpu[0]=cpu[1]=cpu[2]=0;
   gpu=baseline; changes=0; scenario=fault;
   return stock;
+}
+static uint32_t floatBits(float v) {
+  uint32_t bits;
+  memcpy(&bits,&v,sizeof bits);
+  return bits;
+}
+static void factoryGPU(uint64_t at, int value) {
+  gpu=value;
+  agxUpdate((uint64_t[]){at,value,value});
+  assert(nativeUpdate((uint64_t[]){at+6,floatBits(value/1000.f)}));
+}
+static void testGPUFollow(void) {
+  assert(!gpuMilliwatts(floatBits(NAN)) && !gpuMilliwatts(floatBits(INFINITY)) &&
+         !gpuMilliwatts(floatBits(-2.0f)) && !gpuMilliwatts(0));
+  assert(gpuMilliwatts(1103871840)==25468);
+  Targets have=reset(0);
+  Targets limited={3096,3096,1788,21000};
+  gpu=22086;
+  assert(!check(stock) && !apply(&have,limited));
+  assert(gpu==22086 && gpuPhase==MPGPUReadOnly && changes==3 && cpu[0]==3096);
+  uint64_t at=ticks()-100;
+  agxUpdate((uint64_t[]){at,22086,22086});
+  assert(!nativeUpdate((uint64_t[]){at+1,floatBits(22.056f)}));
+  assert(!nativeUpdate((uint64_t[]){at+gpuPairTicks+1,floatBits(22.086f)}));
+  assert(!apply(&have,limited) && changes==3);
+  factoryGPU(ticks()-10,22079);
+  assert(!apply(&have,limited) && gpu==21000 && shared->gpuBase==22079 && changes==4);
+  assert(!apply(&have,limited) && changes==4 && gpuPhase==MPGPUOwned);
+  factoryGPU(ticks(),22069);
+  assert(!apply(&have,limited) && gpu==21000 && shared->gpuBase==22069 && changes==5);
+  factoryGPU(ticks(),19104);
+  assert(!apply(&have,limited) && changes==5 && gpu==19104 && !shared->pair[3]);
+  assert(gpuPhase==MPGPUFactory && !check(have));
+  gpu=18500;
+  assert(!apply(&have,limited) && gpuPhase==MPGPUReadOnly && changes==5);
+  assert(releaseOwned() && changes==8 && gpu==18500 && !mockHold);
+  have=reset(0);
+  factoryGPU(ticks()-gpuFreshTicks-500,22340);
+  assert(!gpuFollow(&have,21000) && !changes);
+  factoryGPU(ticks(),22340);
+  assert(!gpuFollow(&have,21000) && gpu==21000 && changes==1);
+  assert(releaseOwned() && gpu==22340 && changes==2);
+  for (int same=0;same<2;same++) {
+    have=reset(0);
+    assert(!gpuFollow(&have,21000) && changes==1);
+    if (same) factoryGPU(ticks(),21000);
+    else agxUpdate((uint64_t[]){ticks(),21000,21000});
+    assert(releaseOwned() && changes==1 && gpu==21000);
+  }
+  have=reset(0);
+  factoryGPU(ticks(),22079);
+  assert(!gpuFollow(&have,21000));
+  gpu=19104; // A stale notification must never lift the newer cap.
+  assert(!gpuFollow(&have,21000) && changes==1 && gpu==19104 && !shared->pair[3]);
+  assert(releaseOwned() && changes==1);
+  have=reset(0);
+  factoryGPU(ticks(),118753);
+  assert(!gpuFollow(&have,21000) && !changes && gpu==118753);
+  // A CLPC CPU ceiling is local to CPU requests. Repeat with the
+  // independent GPU limiter and with CPU control to check both edges.
+  have=reset(0);
+  assert(releaseOwned());
+  uint64_t checked=0;
+  DomainCycle onlyGPU={.goal={0,0,0,16000}};
+  assert(!runControl(onlyGPU,&have,stamp(),&checked,true,false));
+  assert(gpu==16000 && changes==1 && !mockHold);
+  choice((uint64_t[]){ticks(),1,0,12,12},true);
+  assert(restriction);
+  assert(!runControl(onlyGPU,&have,stamp(),&checked,true,false) && gpu==16000);
+  factoryGPU(ticks(),20310);
+  assert(!runControl(onlyGPU,&have,stamp(),&checked,false,true));
+  assert(gpu==16000 && changes==2 && !mockHold && restriction);
+  scenario=4;
+  assert(!runControl(onlyGPU,&have,stamp(),&checked,true,false) && gpu==16000);
+  scenario=9;
+  assert(runControl(onlyGPU,&have,stamp(),&checked,true,false)==MPPlatformPressure);
+  scenario=0;
+  DomainCycle both={.goal=limited};
+  assert(!runControl(both,&have,stamp(),&checked,true,false) && mockHold && !armed);
+  assert(releaseOwned() && !mockHold);
+  have=reset(0);
+  choice((uint64_t[]){ticks(),1,19,6,19},false);
+  factoryGPU(ticks(),34480);
+  assert(!apply(&have,limited) && cpu[0]==2868 && cpu[1]==3096 && gpu==21000);
+  choice((uint64_t[]){ticks(),1,19,19,19},false);
+  choice((uint64_t[]){ticks(),2,19,4,19},true);
+  factoryGPU(ticks(),35000);
+  assert(!apply(&have,limited) && cpu[0]==3096 && cpu[1]==2352 && gpu==21000);
+  scenario=3;
+  assert(runControl(onlyGPU,&have,stamp(),&checked,true,false)==16);
+  assert(releaseOwned() && gpu==35000 && !mockHold);
+  puts("PASS  CPU CLPC 限制不撤销独立 GPU，联合控制逐簇取低，保留原厂 GPU 保护");
+  puts("PASS  CLPC/AGX 配对、过期通知、同值改写、原厂低预算、仅观察与动态归还");
 }
 int main(int argc,char **argv) {
   assert(argc==2 || argc==3);
@@ -112,6 +214,7 @@ int main(int argc,char **argv) {
     assert(!requiredSensors(@{@"cpuVisiblePeakC":@79},1,0));
     assert(!requiredSensors(@{@"cpuVisiblePeakC":@79,@"batteryMaxC":@42},0,42));
     assert(requiredSensors(@{@"cpuVisiblePeakC":@79,@"batteryMaxC":@39},0,42));
+    testGPUFollow();
     Targets next = {3096,3096,1788,25000};
     for(int i=5;i<=50;i++) assert(allowed(3096,1788,i*1000));
     assert(!allowed(3095,0,baseline) && !allowed(0,2592,baseline) &&
@@ -130,7 +233,7 @@ int main(int argc,char **argv) {
       have=reset(0);
       assert(!apply(&have,next));
       scenario=fault;
-      assert(check(have)==16 && releaseOwned() && equal(current(),stock));
+      assert(check(have)==(fault==4 ? MPPlatformPressure : 16) && releaseOwned() && equal(current(),stock));
     }
     have=reset(0);
     assert(!apply(&have,next));
@@ -171,7 +274,7 @@ int main(int argc,char **argv) {
     assert(releaseOwned());
     have=reset(0);
     choice((uint64_t[]){ticks(),0,5,5,5},false);
-    assert(gate(true)==16 && releaseOwned());
+    assert(!gate(true) && releaseOwned());
     have=reset(0);
     observed((uint64_t[]){ticks(),7,7,7,3567},0);
     assert(observedMHz[0]==3096);
@@ -185,7 +288,9 @@ int main(int argc,char **argv) {
     assert(!apply(&have,next) && cpu[0]==2352 && cpu[1]==3096);
     p1[3]=12;
     choice(p1,false);
-    assert(gate(true)==16 && releaseOwned() && !mockHold);
+    assert(!gate(true) && releaseOwned() && !mockHold);
+    assert(pollDelay(true,177815000)==0 && pollDelay(true,90000000)==0);
+    assert(pollDelay(true,20000000)==20 && pollDelay(false,177815000)==100);
     for (int i=0;i<8;i++) {
       have=reset(0);
       switch (i) {
@@ -198,7 +303,8 @@ int main(int argc,char **argv) {
         case 6: topology((uint64_t[]){ticks(),2,3}); break;
         case 7: sleepBase-=100000000; break;
       }
-      assert(apply(&have,next)!=0 && changes==0 && releaseOwned());
+      int rc=apply(&have,next);
+      assert(rc!=0 && (rc==48)==(i==3) && changes==0 && releaseOwned());
     }
     have=reset(0);
     shared->pair[1]=transaction(2352,3096);
@@ -207,11 +313,37 @@ int main(int argc,char **argv) {
     have=reset(0);
     shared->pair[1]=transaction(2352,3096);
     cpu[1]=2352;
+    shared->phase=MPReadback;
     shared->tick=stamp()-610000000;
     pid_t worker=fork();
     assert(worker>=0);
     if (worker==0) { sleep(3); _exit(0); }
     assert(supervise(worker)==80 && releaseOwned() && cpu[1]==0 && !mockHold);
+    assert(missedAge>=600000000 && !strcmp(phaseNames[missedPhase],"readback"));
+    have=reset(0);
+    shared->ending=true;
+    shared->tick=stamp()-610000000;
+    worker=fork();
+    assert(worker>=0);
+    if (!worker) { sleep(3); _exit(0); }
+    assert(supervise(worker)==23 && releaseOwned());
+    // Stall the consumer completely. The control thread must still be able
+    // to apply, read back, then release without doing any disk I/O.
+    have=reset(0);
+    auditQueue=&shared->log;
+    off_t beforeAudit=used;
+    assert(!apply(&have,next) && changes && releaseOwned());
+    assert(used==beforeAudit && auditQueue->head>0 && !auditQueue->tail);
+    auditQueue->closing=true;
+    pthread_t writer;
+    assert(!pthread_create(&writer,NULL,writeAudit,auditQueue));
+    assert(!pthread_join(writer,NULL) && !auditQueue->failed && auditQueue->head==auditQueue->tail && used>beforeAudit);
+    have=reset(0);
+    auditQueue->head=auditCapacity;
+    assert(apply(&have,next)==44 && !changes && auditQueue->failed);
+    assert(releaseOwned() && !mockHold);
+    auditQueue=NULL;
+    puts("PASS  监护超时独立归还，日志阻塞不影响控制，队列满拒绝新写入");
     have=reset(0);
     shared->hold=false; armed=false; online=topologyUnknown; mockHold=0;
     origin=ticks()-109000000; mockMask=8191;
@@ -305,11 +437,9 @@ int main(int argc,char **argv) {
     resumeFrame[2]++;
     assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==24); // wrong receipt
     resumeFrame[2]=receipt[0];
-    restriction=true;
-    assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==16);
-    restriction=false;invalid=true;
+    invalid=true;
     assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==41);
-    invalid=false;gpu=18000;
+    invalid=false;gpu=-1;
     assert(receiveGoal(pair[1],&cycle,&have,resumeFrame)==18);
     gpu=baseline;
     assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame));
@@ -322,6 +452,88 @@ int main(int argc,char **argv) {
     assert(!prepareCPU(have,true) && shared->hold && !armed && changes==atRest);
     assert(!prepareCPU(have,true) && !armed && changes==atRest);
     assert(releaseOwned());
+    // A CPU ceiling must not invalidate the verified return.
+    have=reset(0);
+    assert(!apply(&have,next));
+    cycle=(DomainCycle){.goal=next};
+    assert(!enterObservation(pair[1],&cycle,&have,0));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    uint64_t beforeLimit=ticks()-100;
+    choice((uint64_t[]){beforeLimit,1,0,10,10},false);
+    assert(restriction && !observationHealth(&cycle));
+    choice((uint64_t[]){beforeLimit+10,2,0,19,0},false);
+    choice((uint64_t[]){beforeLimit+11,1,0,19,0},true);
+    refreshRestriction();
+    assert(restriction);
+    choice((uint64_t[]){beforeLimit+12,1,0,19,0},false);
+    refreshRestriction();
+    assert(!restriction);
+    choice((uint64_t[]){ticks(),1,19,6,6},true);
+    assert(restriction);
+    uint64_t progress[2]={0};
+    assert(!sendFeedback(pair[1],stamp(),&cycle));
+    assert(read(pair[0],progress,sizeof progress)==sizeof progress);
+    assert(progress[1]==MPFeedbackWord(baseline,MPGPUReleased,0,0));
+    resumeFrame[0]=stamp();resumeFrame[2]=receipt[0];
+    assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame) && !cycle.returnedAt);
+    assert(!armed && !mockHold && equal(cycle.goal,stock));
+    // Deliberately reduce during a frequency ceiling, never during system pressure.
+    have=reset(0);
+    cycle=(DomainCycle){.goal=next};
+    assert(!enterObservation(pair[1],&cycle,&have,46));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    uint64_t tHot=ticks()-100;
+    choice((uint64_t[]){tHot,1,19,11,11},true);
+    choice((uint64_t[]){tHot,1,19,6,6},false);
+    choice((uint64_t[]){tHot,2,19,10,9},true);
+    choice((uint64_t[]){tHot,0,6,4,3},true);
+    assert(!sendFeedback(pair[1],stamp(),&cycle));
+    assert(read(pair[0],progress,sizeof progress)==sizeof progress && progress[1]==MPFeedbackWord(baseline,MPGPUReleased,0,0));
+    uint64_t coolFrame[]={stamp(),MPDomainResumeCooling,receipt[0],0};
+    assert(!receiveGoal(pair[1],&cycle,&have,coolFrame) && !armed && !shared->hold);
+    assert(boundedMHz(0,selected[0],3300)==2868 && boundedMHz(1,selected[1],3096)==3096);
+    assert(boundedMHz(2,selected[2],2532)==2112 && gate(true)!=0);
+    assert(receiveGoal(pair[1],&cycle,&have,coolFrame)==24);
+    assert(!enterObservation(pair[1],&cycle,&have,46));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    scenario=9;coolFrame[0]=stamp();coolFrame[2]=receipt[0];
+    assert(!receiveGoal(pair[1],&cycle,&have,coolFrame) && cycle.returnedAt);
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    puts("PASS  高温预检取两路原厂上限、选档和用户请求最小值，热压力仍拦截");
+    puts("PASS  原厂限制保持观察，按簇和来源复核解除，恢复不携带旧档");
+    have=reset(0);
+    cycle=(DomainCycle){.goal=next};
+    assert(!apply(&have,next));
+    assert(!enterObservation(pair[1],&cycle,&have,46));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt);
+    // A transient thermal warning *during* cooling must also keep the
+    // observer alive, without allowing even a stock resume until cleared.
+    scenario=9;
+    assert(!observationHealth(&cycle) && blockedDuringReturn(&cycle));
+    int restingChanges=changes;
+    resumeFrame[0]=stamp();resumeFrame[2]=receipt[0];
+    assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt && receipt[1]==MPFactoryRestricted);
+    assert(!mockHold && cycle.returnedAt==receipt[0] && changes==restingChanges);
+    assert(!sendFeedback(pair[1],stamp(),&cycle));
+    assert(read(pair[0],progress,sizeof progress)==sizeof progress);
+    assert(progress[1]==MPFeedbackWord(baseline,MPGPUReleased,1,1));
+    scenario=0;
+    assert(!observationHealth(&cycle) && !blockedDuringReturn(&cycle));
+    scenario=9;
+    assert(!observationHealth(&cycle));
+    scenario=0;
+    assert(!observationHealth(&cycle) && !blockedDuringReturn(&cycle));
+    resumeFrame[0]=stamp();resumeFrame[2]=receipt[0];
+    assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame));
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt && receipt[1]==MPFactoryRestricted);
+    assert(!sendFeedback(pair[1],stamp(),&cycle));
+    assert(read(pair[0],progress,sizeof progress)==sizeof progress);
+    assert(progress[1]==MPFeedbackWord(baseline,MPGPUReleased,0,2));
+    resumeFrame[0]=stamp();resumeFrame[2]=receipt[0];
+    assert(!receiveGoal(pair[1],&cycle,&have,resumeFrame) && !cycle.returnedAt);
+    assert(!armed && !mockHold && equal(current(),stock) && changes==restingChanges);
+    puts("PASS  冷却中再次出现系统热警告时保持只读，撤销旧的恢复许可");
     for(int cause=46;cause<=47;cause++) {
       have=reset(0);
       assert(!apply(&have,next));
@@ -334,8 +546,9 @@ int main(int argc,char **argv) {
     cycle=(DomainCycle){.goal=next};
     assert(!apply(&have,next));
     gpu=14000;
-    assert(enterObservation(pair[1],&cycle,&have,46)==22 && !cycle.returnedAt && gpu==14000);
-    assert(!poll(&untouched,1,0));
+    assert(!enterObservation(pair[1],&cycle,&have,46) && cycle.returnedAt && gpu==14000);
+    assert(read(pair[0],receipt,sizeof receipt)==sizeof receipt && receipt[1]==46);
+    assert(!shared->pair[3] && !mockHold && cpu[0]==0 && cpu[1]==0 && cpu[2]==0);
     close(pair[0]);close(pair[1]);
     // Close the stock-only peer during the verified return. No write can be
     // queued after cancellation and there is no expired heartbeat.
