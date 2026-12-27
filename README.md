@@ -58,4 +58,4 @@ CPU 上限通过私有接口动态跟随系统选档。它有延迟，早期实�
 
 [构建与测试](docs/development.md) · [控制流程与日志](docs/implementation.md) · [技术路线与实验结论](docs/research/README.md) · [研究工具与数据](Research/README.md) · [工程笔记](docs/engineering-notes/README.md)
 
-MacPower 采用 [MIT 许可](LICENSE)。部分遥测实现参考 [macmon](https://github.com/vladkens/macmon)，[第三方许可](Sources/PowerSurvey/macmon-LICENSE.txt)随应用提供。
+MacPower 的原创代码与文档采用 [MITNC-1.0 许可](LICENSE)。部分遥测实现参考 [macmon](https://github.com/vladkens/macmon)，这些上游部分继续采用 [MIT 许可](Sources/PowerSurvey/macmon-LICENSE.txt)，详见[第三方声明](THIRD_PARTY_NOTICES.md)。
